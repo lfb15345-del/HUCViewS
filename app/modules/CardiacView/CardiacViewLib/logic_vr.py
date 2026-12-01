@@ -139,14 +139,16 @@ class VRMixin:
             try:
                 hu0 = slicer.util.arrayFromVolume(src)[crop]
                 g2, _ = self._gridNode(src, lo, hi, 1)
-                def med(node, keys):
-                    mk = self._segmentMaskArray(node, g2, keys) if node is not None else None
-                    if mk is None or mk.sum() < 200: return None
-                    from scipy import ndimage as _nd
-                    mk2 = _nd.binary_erosion(mk, iterations=1); mk = mk2 if mk2.sum() > 100 else mk
-                    return float(np.median(hu0[mk]))
-                vm = med(hc, ("myocardium",)); vb = med(hc, ("left ventricle",)) or med(seg, ("aorta",)); vr = med(hc, ("right ventricle",))
-                slicer.mrmlScene.RemoveNode(g2)
+                try:
+                    def med(node, keys):
+                        mk = self._segmentMaskArray(node, g2, keys) if node is not None else None
+                        if mk is None or mk.sum() < 200: return None
+                        from scipy import ndimage as _nd
+                        mk2 = _nd.binary_erosion(mk, iterations=1); mk = mk2 if mk2.sum() > 100 else mk
+                        return float(np.median(hu0[mk]))
+                    vm = med(hc, ("myocardium",)); vb = med(hc, ("left ventricle",)) or med(seg, ("aorta",)); vr = med(hc, ("right ventricle",))
+                finally:
+                    slicer.mrmlScene.RemoveNode(g2)                       # 途中で失敗しても参照用の画像（cv_vrgrid・切り出しと同じ大きさ）をシーンに残さない（残ると症例ファイルに入る。版 26）
                 if vm is not None: c["myo"] = vm
                 if vb is not None: c["blood"] = vb
                 if vr is not None: c["rv"] = vr
