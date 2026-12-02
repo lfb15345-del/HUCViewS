@@ -62,34 +62,46 @@ class FourDMixin:
         A2 = A.copy(); A2[:3, :3] = A[:3, :3] * fx[None, :]; A2[:3, 3] = (A @ np.r_[o, 1.0])[:3]
         M2 = slicer.util.vtkMatrixFromArray(A2)
         seq = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLSequenceNode", "CV 4D 位相")
-        seq.SetIndexName("phase"); seq.SetIndexUnit(""); seq.SetIndexType(seq.NumericIndex)
-        labels = []
-        for i, (lab, vol) in enumerate(phases):
-            status(f"4D を準備中: 位相 {i + 1}/{len(phases)}（{lab}）…")
-            tmp = None; loaded = None; arr = None
-            if callable(vol): vol = loaded = vol()
-            if isinstance(vol, np.ndarray):                                   # 配列で渡された（3D を作った CT と同じ格子）
-                arr, vol, loaded = vol, src, None
-            same = (vol.GetImageData() is not None and tuple(vol.GetImageData().GetDimensions()) == tuple(src.GetImageData().GetDimensions())
-                    and np.allclose(vol.GetSpacing(), src.GetSpacing(), atol=1e-3) and np.allclose(vol.GetOrigin(), src.GetOrigin(), atol=1e-2))
-            if not same:
-                tmp = slicer.modules.volumes.logic().ResampleVolumeToReferenceVolume(vol, src); vol = tmp
-            a = pool(arr if arr is not None else slicer.util.arrayFromVolume(vol)); arr = None
-            out = np.clip(-1024.0 + (a + 1024.0) * wgt, -1024, 3071).astype(np.int16); del a
-            if tmp is not None: slicer.mrmlScene.RemoveNode(tmp)
-            if loaded is not None and loaded is not src: slicer.mrmlScene.RemoveNode(loaded)
-            node = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLScalarVolumeNode", f"CV 4D {lab}")
-            node.SetIJKToRASMatrix(M2); slicer.util.updateVolumeFromArray(node, out)
-            seq.SetDataNodeAtValue(node, str(i)); slicer.mrmlScene.RemoveNode(node); labels.append(str(lab))
-            slicer.app.processEvents()
-        seq.SetAttribute("CV.4D.labels", "|".join(labels))
-        br = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLSequenceBrowserNode", "CV 4D 再生")
-        br.SetAndObserveMasterSequenceNodeID(seq.GetID()); br.SetPlaybackLooped(True); br.SetPlaybackRateFps(8.0)
-        slicer.modules.sequences.logic().UpdateProxyNodesFromSequences(br)
-        proxy = br.GetProxyNode(seq); proxy.SetName("CV 4D")
-        proxy.CreateDefaultDisplayNodes()
-        self._adopt4D(br)
-        self.vr4D.SetVisibility(False)
+        tmp = loaded = node = None
+        try:
+            seq.SetIndexName("phase"); seq.SetIndexUnit(""); seq.SetIndexType(seq.NumericIndex)
+            labels = []
+            for i, (lab, vol) in enumerate(phases):
+                status(f"4D を準備中: 位相 {i + 1}/{len(phases)}（{lab}）…")
+                tmp = None; loaded = None; arr = None
+                if callable(vol): vol = loaded = vol()
+                if isinstance(vol, np.ndarray):                               # 配列で渡された（3D を作った CT と同じ格子）
+                    arr, vol, loaded = vol, src, None
+                same = (vol.GetImageData() is not None and tuple(vol.GetImageData().GetDimensions()) == tuple(src.GetImageData().GetDimensions())
+                        and np.allclose(vol.GetSpacing(), src.GetSpacing(), atol=1e-3) and np.allclose(vol.GetOrigin(), src.GetOrigin(), atol=1e-2))
+                if not same:
+                    tmp = slicer.modules.volumes.logic().ResampleVolumeToReferenceVolume(vol, src); vol = tmp
+                a = pool(arr if arr is not None else slicer.util.arrayFromVolume(vol)); arr = None
+                out = np.clip(-1024.0 + (a + 1024.0) * wgt, -1024, 3071).astype(np.int16); del a
+                if tmp is not None: slicer.mrmlScene.RemoveNode(tmp)
+                if loaded is not None and loaded is not src: slicer.mrmlScene.RemoveNode(loaded)
+                node = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLScalarVolumeNode", f"CV 4D {lab}")
+                node.SetIJKToRASMatrix(M2); slicer.util.updateVolumeFromArray(node, out)
+                seq.SetDataNodeAtValue(node, str(i)); slicer.mrmlScene.RemoveNode(node); labels.append(str(lab))
+                slicer.app.processEvents()
+            seq.SetAttribute("CV.4D.labels", "|".join(labels))
+            br = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLSequenceBrowserNode", "CV 4D 再生")
+            br.SetAndObserveMasterSequenceNodeID(seq.GetID()); br.SetPlaybackLooped(True); br.SetPlaybackRateFps(8.0)
+            slicer.modules.sequences.logic().UpdateProxyNodesFromSequences(br)
+            proxy = br.GetProxyNode(seq); proxy.SetName("CV 4D")
+            proxy.CreateDefaultDisplayNodes()
+            self._adopt4D(br)
+            self.vr4D.SetVisibility(False)
+        except BaseException:
+            # 途中で失敗した時（位相の読み込み・メモリ不足など）は、作りかけの 4D（位相の Sequence・再生）と一時の CT を消してから知らせる。
+            # 前はシーンに残り、入口が「4D の準備に失敗しました（3D はそのまま使えます）」の後に、そのまま症例に保存していた（版 27）
+            for n in (node, tmp, loaded):
+                try:
+                    if n is not None and n is not src and slicer.mrmlScene.IsNodePresent(n): slicer.mrmlScene.RemoveNode(n)
+                except Exception: pass
+            try: self.clear4D()
+            except Exception: pass
+            raise
         status(f"4D（{len(phases)} 位相・{gsp[2]:.2f}×{gsp[1]:.2f}×{gsp[0]:.2f} mm）の準備ができました")
         return len(phases)
 

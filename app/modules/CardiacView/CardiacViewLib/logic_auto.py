@@ -109,7 +109,9 @@ class AutoMixin:
                 import traceback; traceback.print_exc()
                 raise RuntimeError("AI の部品を入れられませんでした（ネットワークにつながっているか確かめてください）: " + (str(e) or type(e).__name__)[:120]) from e
         seg = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLSegmentationNode", f"{vol.GetName()} {kind}")
-        inp = self._aiInput(vol, kind)
+        try: inp = self._aiInput(vol, kind)
+        except BaseException:                                                 # AI に渡す CT を作れない時（メモリ不足など）も、空の区分けをシーンに残さない（版 27）
+            slicer.mrmlScene.RemoveNode(seg); raise
         seg.SetReferenceImageGeometryParameterFromVolumeNode(inp)
         t0 = time.time()
         try:
