@@ -4,6 +4,38 @@ CardiacViewLogic の一部（LayoutMixin）。元の CardiacView.py の中身を
 from .common import *
 
 
+def _softCenter():
+    """4 画面の断面の真ん中の丸（Slicer の「3 断面を動かす」つまみ。直径 18 画素の白い玉で、いちばん見たい所を隠す）を、小さく淡い点にする。
+    つかめる範囲は Slicer が別に決めているので変わらない。色は Slicer が描くたびに塗り直すので、絵の具（Property）ごと取り替える"""
+    lm = slicer.app.layoutManager()
+    for nm in ("Red", "Yellow", "Green"):
+        try:
+            w = lm.sliceWidget(nm)
+            if w is None: continue
+            v = w.sliceView(); rw = v.renderWindow(); R = rw.GetRenderers(); k = max(1.0, rw.GetSize()[0] / float(max(1, v.width))); hit = False      # k = 細かい画面（拡大率）の分
+            for i in range(R.GetNumberOfItems()):
+                P = R.GetItemAsObject(i).GetViewProps()
+                for j in range(P.GetNumberOfItems()):
+                    a = P.GetItemAsObject(j); m = a.GetMapper() if a.IsA("vtkActor2D") else None
+                    if m is None or not m.IsA("vtkPolyDataMapper2D") or m.GetNumberOfInputConnections(0) < 1: continue
+                    s = m.GetInputConnection(0, 0).GetProducer()
+                    if s is None or not s.IsA("vtkSphereSource") or s.GetRadius() not in (9.0, 7.0): continue
+                    out = s.GetRadius() == 9.0; s.SetRadius((3.0 if out else 2.0) * k); s.SetThetaResolution(24); s.SetPhiResolution(12)      # 外側 = 黒いふち（造影の白い所でも見える）、内側 = 白
+                    q = vtk.vtkProperty2D(); q.SetColor(*((0.0, 0.0, 0.0) if out else (1.0, 1.0, 1.0))); q.SetOpacity(0.10 if out else 0.20); a.SetProperty(q); hit = True      # 玉の表と裏・2 枚の断面の分で 4 回重なる
+            if hit: v.scheduleRender()
+        except Exception as e: print("center mark:", e)
+
+
+def _mprLines():
+    """断面の交線・つまみを、今の決まり（出す・消す）に合わせて作り直す。Slicer は断面が動いた時にしか作り直さないので、4 画面 → 1 画面 → 4 画面で、断面を動かすまで 3 つの軸が消えたままだった。
+    つまみを消した時も、動かすまで残っていた → 「動いた」と知らせる"""
+    lm = slicer.app.layoutManager()
+    for nm in ("Red", "Yellow", "Green"):
+        try: lm.sliceWidget(nm).mrmlSliceNode().Modified()
+        except Exception: pass
+    _softCenter()
+
+
 class _MprMark:
     """4 画面の 3D に「3 断面が交わる点」の十字マーク（いつも手前に表示＝体の中でも見える）。アプリ全体で 1 つ"""
     COLS = {"Red": (0.95, 0.30, 0.20), "Yellow": (0.93, 0.84, 0.30), "Green": (0.43, 0.69, 0.29)}
@@ -22,11 +54,11 @@ class _MprMark:
         self.lines = {}
         for nm, col in self.COLS.items():
             src = vtk.vtkLineSource(); a = vtk.vtkActor(); m = vtk.vtkPolyDataMapper(); m.SetInputConnection(src.GetOutputPort()); a.SetMapper(m)
-            pr = a.GetProperty(); pr.SetColor(*col); pr.SetLineWidth(5.0); pr.LightingOff(); pr.SetOpacity(1.0)
+            pr = a.GetProperty(); pr.SetColor(*col); pr.SetLineWidth(3.0); pr.LightingOff(); pr.SetOpacity(0.75)
             self.ren.AddActor(a); self.lines[nm] = (src, a)
         self.ball = vtk.vtkSphereSource(); self.ball.SetThetaResolution(20); self.ball.SetPhiResolution(14)
         ba = vtk.vtkActor(); bm = vtk.vtkPolyDataMapper(); bm.SetInputConnection(self.ball.GetOutputPort()); ba.SetMapper(bm)
-        ba.GetProperty().SetColor(1, 1, 1); ba.GetProperty().SetAmbient(0.6); self.ren.AddActor(ba); self.ballA = ba
+        ba.GetProperty().SetColor(1, 1, 1); ba.GetProperty().SetAmbient(0.6); ba.GetProperty().SetOpacity(0.45); self.ren.AddActor(ba); self.ballA = ba
         self.tags = []; self.on = False
 
     def remove(self):
@@ -67,7 +99,7 @@ class _MprMark:
             if nu < 1e-6: continue
             u /= nu; src, a = self.lines[nm]
             src.SetPoint1(*(c - u * L)); src.SetPoint2(*(c + u * L))
-        self.ball.SetCenter(*c); self.ball.SetRadius(max(2.5, L * 0.12))
+        self.ball.SetCenter(*c); self.ball.SetRadius(max(1.0, L * 0.045))             # 小さく淡く（真ん中は、いちばん見たい所）
         self.view.scheduleRender()
 
 
@@ -395,6 +427,7 @@ class LayoutMixin:
             except Exception as e: print("handles:", e)
             try: dn.SetIntersectingSlicesLineThicknessMode(1)
             except Exception: pass
+        if show: _mprLines(); qt.QTimer.singleShot(0, _mprLines); qt.QTimer.singleShot(300, _mprLines)      # 画面割りが決まってから、もう一度
 
     def resetMPR(self, render=True):
         """斜めにした断面を、軸位・矢状断・冠状断に戻す（いまの十字の位置・心臓の中心で）"""
@@ -490,6 +523,7 @@ class LayoutMixin:
         if prev is not None:
             self._maxPrev = None; lm.setLayout(prev)
             if prev == CV_LAYOUT_FOUR: self._equalSplit(); qt.QTimer.singleShot(120, self._equalSplit)
+            if getattr(self, "layoutKind", "") == "four": _mprLines(); qt.QTimer.singleShot(0, _mprLines); qt.QTimer.singleShot(300, _mprLines)
             return
         if getattr(self, "layoutKind", "3d") == "3d": return
         self._maxPrev = lm.layout

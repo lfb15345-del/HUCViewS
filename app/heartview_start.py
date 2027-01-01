@@ -31,6 +31,12 @@ def _copyApp(srcApp, HV):
         ds[:] = [d for d in ds if d != "__pycache__"]
         rels += [os.path.relpath(os.path.join(r, f), srcApp) for f in fs if not f.endswith((".pyc", ".new"))]
     rels.sort(key=lambda q: (q.replace("\\", "/") == "version.txt", q))
+    def same(rel):                                                # 中身が同じ物は触らない（計算の部品 hucv_*.dll は、ほかの Slicer が開いていると入れ替えられない。名前に中身の印が入っているので、同じ名前 = 同じ中身）
+        try:
+            a, b = os.path.join(srcApp, rel), os.path.join(HV, rel)
+            return os.path.getsize(a) == os.path.getsize(b) and open(a, "rb").read() == open(b, "rb").read()
+        except OSError: return False
+    rels = [q for q in rels if q == "version.txt" or not same(q)]
     done = []
     try:
         for rel in rels:

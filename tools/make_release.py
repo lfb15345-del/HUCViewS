@@ -29,14 +29,15 @@ def run(cmd, check=True):
 
 
 def copy_cardiacview(dst):
-    """CardiacView.py と部品（CardiacViewLib の .py）だけを写す（同じフォルダのほかのもの・__pycache__ は写さない）"""
+    """CardiacView.py と部品（CardiacViewLib の .py と、C で書いた計算の部品 hucv_*）だけを写す（同じフォルダのほかのもの・__pycache__ は写さない）"""
     os.makedirs(dst, exist_ok=True)
     shutil.copy2(os.path.join(SRC_CV, "CardiacView.py"), os.path.join(dst, "CardiacView.py"))
     lib = os.path.join(SRC_CV, "CardiacViewLib")
     if os.path.isdir(lib):
         os.makedirs(os.path.join(dst, "CardiacViewLib"), exist_ok=True)
+        names = open(os.path.join(lib, "native_files.py"), encoding="utf-8").read() if os.path.exists(os.path.join(lib, "native_files.py")) else ""
         for f in sorted(os.listdir(lib)):
-            if f.endswith(".py"): shutil.copy2(os.path.join(lib, f), os.path.join(dst, "CardiacViewLib", f))
+            if f.endswith(".py") or (f.startswith("hucv_") and f in names): shutil.copy2(os.path.join(lib, f), os.path.join(dst, "CardiacViewLib", f))
 
 
 def assemble(ver):
@@ -44,12 +45,16 @@ def assemble(ver):
     if os.path.exists(app): shutil.rmtree(app)
     shutil.copytree(SRC_APP, app, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "version.txt"))
     copy_cardiacview(os.path.join(app, "modules", "CardiacView"))
+    nat = os.path.join(SRC_CV, "native")                                 # C で書いた計算の元（だれでも中身を確かめて、自分で組み立てられるように）
+    if os.path.isdir(nat):
+        os.makedirs(os.path.join(REPO_DIR, "native"), exist_ok=True)
+        for f in ("hucv.c", "hucv_cpu.c", "build.py"): shutil.copy2(os.path.join(nat, f), os.path.join(REPO_DIR, "native", f))
     open(os.path.join(app, "version.txt"), "w", encoding="ascii").write(ver + "\n")
     bad = []
     for root, dirs, files in os.walk(REPO_DIR):                       # リポジトリ全体を確認（.git・dist・非公開ファイルは除く）
         dirs[:] = [d for d in dirs if d not in (".git", "dist", "__pycache__")]
         for f in files:
-            if f == ".private_forbid.txt" or not f.endswith((".py", ".ps1", ".bat", ".txt", ".md", ".sh", ".json")): continue
+            if f == ".private_forbid.txt" or not f.endswith((".py", ".ps1", ".bat", ".txt", ".md", ".sh", ".json", ".c")): continue
             t = open(os.path.join(root, f), encoding="utf-8", errors="ignore").read()
             for pat in FORBID:
                 for m in re.finditer(pat, t):

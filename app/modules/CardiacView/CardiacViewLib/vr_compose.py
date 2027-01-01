@@ -14,7 +14,7 @@ class _CPU:
     @staticmethod
     def arr(a): return np.asarray(a)
     @staticmethod
-    def gauss(a, s): return _gauss(a, s)
+    def gauss(a, s): return _gaussF(a, s)
     @staticmethod
     def take(a, i, ax): return np.take(a, i, axis=ax, mode="clip")
     @staticmethod
@@ -152,6 +152,11 @@ def gpuFree():
 # ---------------------------------------------------------------- 格子を移す
 def taps(x, n, B, sigma=0.0):
     """位置 x（画素）の重み。B = 1: なめらか（B スプライン）/ 1/3: 縁をより残す（Mitchell）。sigma > 0 なら、先に gaussian_filter（端は伸ばす）をかけてから写したのと同じ重み。戻り値 (番号 (len, k), 重み (len, k))"""
+    return tapsB(x, n, B, sigma)[:2]
+
+
+def tapsB(x, n, B, sigma=0.0):
+    """taps と、端で止める前の最初の番号 (len)"""
     x = np.asarray(x, np.float64); i = np.floor(x).astype(np.int64); f = x - i; C = (1.0 - B) / 2.0
     def k(d):
         d = np.abs(d)
@@ -161,13 +166,13 @@ def taps(x, n, B, sigma=0.0):
     for m in range(-r, r + 1):
         for j in range(4): w[:, j + m + r] += g[m + r] * k(f - (j - 1))
     o = np.arange(-1 - r, 3 + r); keep = np.abs(w).max(0) > 4e-4 if len(w) else np.ones(len(o), bool); w, o = w[:, keep], o[keep]; w = w / w.sum(1, keepdims=True)
-    return np.clip(i[:, None] + o[None], 0, n - 1), w.astype(np.float32)
+    return np.clip(i[:, None] + o[None], 0, n - 1), w.astype(np.float32), i + o[0]
 
 
 class Pull:
     """粗い（または元の）格子の配列を、出力の格子の一部へなめらかに写す。短い向き（x → y → z）から順に広げる: 大きい配列での計算が z の 1 回だけになる"""
     def __init__(self, be, shape, sp, oshape, osp, B=(1.0, 1.0, 1.0), off=(0.0, 0.0, 0.0), sigma=(0.0, 0.0, 0.0)):
-        self.be = be; self.T = [taps((np.arange(o) * os_ + f) / s, n, b, g) for n, s, o, os_, b, f, g in zip(shape, sp, oshape, osp, B, off, sigma)]; self._c = {}
+        self.be = be; T = [tapsB((np.arange(o) * os_ + f) / s, n, b, g) for n, s, o, os_, b, f, g in zip(shape, sp, oshape, osp, B, off, sigma)]; self.T = [t[:2] for t in T]; self._b = [t[2] for t in T]; self.shape = tuple(shape); self._c = {}
         self.lohi = [(i.min(1), i.max(1)) for i, _ in self.T]
 
     def _ax(self, ax, a, b):
@@ -176,6 +181,18 @@ class Pull:
             i, w = self.T[ax]; i, w = i[a:b], w[a:b]; lo, hi = int(i.min()), int(i.max()) + 1; be = self.be
             q = self._c[(ax, a, b)] = (lo, hi, [(be.wt(i[:, j] - lo), be.wt(w[:, j].reshape((-1,) + (1,) * (2 - ax)))) for j in range(i.shape[1]) if np.abs(w[:, j]).max() > 0])
         return q
+
+    def taps3(self):
+        """C の計算に渡す形の重み"""
+        q = self._c.get("C")
+        if q is None: q = self._c["C"] = NC.Taps(self.T, self.shape, self._b)
+        return q
+
+    def whole(self, a):
+        """a（float32）を、出力の格子の全部へ（CPU）"""
+        n = tuple(len(t[0]) for t in self.T)
+        if NC.L is None: return _each(_CPU, n, (self,), lambda *q: (self(a, *q),), (np.empty(n, np.float32),))[0]
+        a = NC.cont(a); o = np.empty(n, np.float32); t = self.taps3(); s = NC.i3(*a.shape); _parMap(lambda z: NC.ck(NC.L.hv_pull(NC.ptr(a), s, t.c, NC.ptr(o[z[0]:z[1]]), *z)), _slabs(0, n[0], 8)); return o
 
     def span(self, ax, a, b): return int(self.lohi[ax][0][a:b].min()), int(self.lohi[ax][1][a:b].max()) + 1
 
@@ -293,6 +310,18 @@ def _tiles(shp, size):
     return [[(n * i // k, n * (i + 1) // k) for i in range(k)] for n, k in ((m, max(1, int(round(m / s)))) for m, s in zip(shp, size))]
 
 
+def _boxes(shp, size):
+    """箱の一覧: [(z0, z1, y0, y1, x0, x1)]"""
+    z, y, x = _tiles(shp, size); return [a + b + c for a in z for b in y for c in x]
+
+
+def _bySlab(fn, n, t=np.float32):
+    """fn(z の区間) の結果（要素ごとの計算）を、塊ごとに同時に計算して 1 つの配列に（t: 型）"""
+    o = np.empty(n, t)
+    def job(ab): o[slice(*ab)] = fn(slice(*ab))
+    _parMap(job, _slabs(0, n[0], 4)); return o
+
+
 def _ready(P, ed):
     """重みを先に作る（ワーカーで取り合わない）"""
     if isinstance(P, PullC): P.prepare(*ed); return
@@ -315,6 +344,9 @@ def occlude(be, op, h, amount=0.75):
     """くぼみの暗さ（1 = 明るい）。まわりがどれだけ不透明な物で囲まれているかを、3 つの広さで見る（平らな面 = 半分）。物の奥深く（切り口になる所）は、囲まれていても暗くしない。
     広いぼかし（4・9 mm）は、半分の細かさの格子で計算して戻す（なめらかな物なので答えはほぼ同じ。計算は 1/8）"""
     n = tuple(op.shape); a = op
+    if be is _CPU and NC.L is not None:
+        op = NC.cont(op); m = tuple((k + 1) // 2 for k in n); a = np.empty(m, np.float32); _parMap(lambda z: NC.ck(NC.L.hv_half(NC.ptr(op), NC.ptr(a), NC.i3(*n), *z)), _slabs(0, m[0], 4)); up = _PULL(be, m, (2.0 * h,) * 3, n, (h,) * 3, off=(-0.5 * h,) * 3); t = up.taps3(); hn, on = NC.i3(*m), NC.i3(*n); o = np.empty(n, np.float32)
+        w4, w9 = (_gaussF(a, (s * s - 0.6 * h * h) ** 0.5 / (2.0 * h)) for s in (4.0, 9.0)); b15, b13 = _gaussF(op, 1.5 / h), _gaussF(op, 1.3 / h); _parMap(lambda b: NC.ck(NC.L.hv_occl(NC.ptr(w4), NC.ptr(w9), hn, t.c, NC.ptr(b15), NC.ptr(b13), NC.ptr(o), on, float(amount), NC.i3(*b))), _boxes(n, TILE)); return o
     for ax in range(3): i = np.minimum(np.arange(2 * ((n[ax] + 1) // 2)), n[ax] - 1); a = 0.5 * (be.take(a, be.wt(i[0::2]), ax) + be.take(a, be.wt(i[1::2]), ax))
     up = (_PULL if be is _CPU else Pull)(be, tuple(a.shape), (2.0 * h,) * 3, n, (h,) * 3, off=(-0.5 * h,) * 3); w4, w9 = (be.gauss(a, (s * s - 0.6 * h * h) ** 0.5 / (2.0 * h)) for s in (4.0, 9.0)); b15, b13 = be.gauss(op, 1.5 / h), be.gauss(op, 1.3 / h)      # 戻す時のならし（B スプライン）の分だけ、ぼかしを弱く
     def fn(*q):
@@ -357,8 +389,11 @@ def fillSlices(a, n, px, lo, hi, extra=None, be=None, need=None):
     extra: 同じ動きでつなぐほかの配列（ほとんどの所が 0 の物）。need(始まり, 終わり): そのスライスの間で見える所（y, x のマスク）。CPU の時だけ使い、ほかの所は動きを測らずに混ぜる。戻り値: (a, extra)。GPU（be）の時は、どれも GPU の配列"""
     be = be or _CPU; nz = a.shape[0]; ims = [a] + ([] if extra is None else [extra]); shp = ((nz - 1) * n + 1,) + tuple(a.shape[1:]); cpu = be is _CPU; out = [np.empty(shp, np.float32) if cpu else be.t.empty(shp, device=be.dev) for _ in ims]
     for o, im in zip(out, ims): o[::n] = im
+    inC = cpu and NC.L is not None
+    if inC: a = NC.cont(a); ims = [a] + ([] if extra is None else [NC.cont(extra)]); n3 = NC.i3(*a.shape); al = np.ones(a.shape[1:], bool)
     def part(ab):
         from scipy import ndimage
+        if inC: p, q = ab; w = al if need is None else NC.cont(need(p, q), bool); NC.ck(NC.L.hv_fill(NC.ptr(a), None if extra is None else NC.ptr(ims[1]), NC.ptr(out[0]), None if extra is None else NC.ptr(out[1]), n3, p, q, n, float(px), float(lo), float(hi), NC.ptr(w))); return
         p, q = ab; w = need(p, q); X = None
         for i in range(1, n):
             f = i / float(n)
@@ -381,7 +416,7 @@ def fillSlices(a, n, px, lo, hi, extra=None, be=None, need=None):
                     f = i / float(n); C[0] = yy - f * ey; C[1] = xx - f * ex; ndimage.map_coordinates(A0, C, order=1, mode="nearest", output=B); C[0] = yy + (1.0 - f) * ey; C[1] = xx + (1.0 - f) * ex; ndimage.map_coordinates(A1, C, order=1, mode="nearest", output=D)
                     B *= 1.0 - f; D *= f; B += D; z = o[(p + j) * n + i][c]; z[v] = B
     def job(ab):
-        if cpu and need is not None: return part(ab)
+        if inC or (cpu and need is not None): return part(ab)
         p, q = ab; g = be.clip(a[p:q + 1], lo, hi); dy, dx = sliceFlow(be, g[:-1], g[1:], px)
         for i in range(1, n):
             f = i / float(n)
@@ -467,11 +502,16 @@ def edtNear(jobs, h):
     """いくつもの「いちばん近い所までの距離（mm）」を同時に。jobs: {名前: (マスク, r mm, ラベルか None)}。r より遠い所は 999（要らないので正しく計算しない → 体軸の向きの塊に分けられる）。
     戻り値 {名前: 距離} / ラベルを渡した時は {名前: (いちばん近い画素のラベル, 距離)}。r 以内は全体で計算した時と同じ"""
     from scipy import ndimage
-    R = {}; W = []
+    R = {}; W = []; ok = {}
     for k, (m, r, lab) in jobs.items():
+        m = np.ascontiguousarray(m)
+        if lab is not None and id(lab) not in ok: ok[id(lab)] = lab.dtype == np.int16 and lab.flags.c_contiguous and 0 <= int(lab.min()) <= int(lab.max()) < 32
         d = np.full(m.shape, 999.0, np.float32); L = None if lab is None else np.zeros(m.shape, lab.dtype); R[k] = d if lab is None else (L, d); pad = int(np.ceil(r / h)) + 1; W += [(m, r, lab, d, L, pad, ab) for ab in _slabs(0, m.shape[0], max(6, pad))]
     def job(q):
-        m, r, lab, d, L, pad, (a, b) = q; c, e = max(0, a - pad), min(m.shape[0], b + pad); s = m[c:e]; bb = _bbox3(s)
+        m, r, lab, d, L, pad, (a, b) = q; n = int(r / h + 1e-9)
+        if NC.L is not None and (1 if lab is None else 32) * n * n < 16000 and (lab is None or ok[id(lab)]):
+            k = int((r / h) ** 2 + 1e-9); T = np.full(k + 2, 999.0, np.float32); T[:k + 1] = h * np.sqrt(np.arange(k + 1)); NC.ck(NC.L.hv_edt(NC.ptr(m, bool), NC.ptr(lab, np.int16), NC.ptr(d), NC.ptr(L), NC.i3(*m.shape), a, b, pad, n, k, NC.ptr(T))); return
+        c, e = max(0, a - pad), min(m.shape[0], b + pad); s = m[c:e]; bb = _bbox3(s)
         if bb is None: return
         y, x = (slice(max(0, bb[i].start - pad), min(m.shape[i], bb[i].stop + pad)) for i in (1, 2)); s = s[:, y, x]; z = slice(a - c, b - c)
         n = int(r / h + 1e-9); S = 1 if lab is None else 32                            # S: 距離の 2 乗の下の桁に、ラベル（31 まで）を入れて運ぶ
@@ -489,7 +529,7 @@ def evenDist(do, di, h, tol=1.5, sg=2.0, n=6, cap=9.0, be=None):
     """AI のラベルの箱の段々をならした距離（mm、中は −）。do・di: ラベルの外・中での、ラベルのふちまでの距離（edtNear）
     AI の速い版のラベルは 3 mm の箱でできている。CT で境目の見えない所（大動脈の壁と縦隔など）の外観は、ラベルの形がそのまま出て階段になる → ふちの ± tol mm の中で、いちばんなめらかな面を探す
     （ならす → 元の距離の ± tol に戻す、のくり返し。架空の大動脈の正解と比べて、面の向きのずれの中央値 18 → 3 度・位置のずれの SD 0.8 → 0.5 mm）。be: GPU で計算する時の入れ物（答えは 0.01 mm まで同じ）"""
-    f0 = np.empty(do.shape, np.float32); _eachSlab(do.shape[0], lambda s: np.subtract(np.where(do[s] > 0.0, np.minimum(do[s], cap), h - np.minimum(di[s], cap)), 0.5 * h, out=f0[s], casting="unsafe")); bb = _bbox3((f0 < cap - h) & (f0 > h - cap))
+    f0 = np.empty(do.shape, np.float32); _eachSlab(do.shape[0], lambda s: np.subtract(np.where(do[s] > 0.0, np.minimum(do[s], cap), h - np.minimum(di[s], cap)), 0.5 * h, out=f0[s], casting="unsafe")); bb = _bboxOf(lambda s: (f0[s] < cap - h) & (f0[s] > h - cap), len(f0))
     if bb is None: return do
     p = int(np.ceil(2.0 * sg / h)); sl = tuple(slice(max(0, b.start - p), min(m, b.stop + p)) for b, m in zip(bb, f0.shape)); g = f0[sl]; f = None
     if be is not None:
@@ -500,9 +540,18 @@ def evenDist(do, di, h, tol=1.5, sg=2.0, n=6, cap=9.0, be=None):
                 f = F.cpu().numpy()
         except Exception as e: print("ふちをならす計算（GPU）→ CPU で:", e); gpuFree()
     if f is None:
-        f = g; lo, hi = g - np.float32(tol), g + np.float32(tol)
-        for s in (sg,) * n + (1.0,): v = f = _gauss(f, s / h); _eachSlab(v.shape[0], lambda q: np.clip(v[q], lo[q], hi[q], out=v[q]))
-    out = do.copy(); v = out[sl]; _eachSlab(v.shape[0], lambda q: np.copyto(v[q], f[q] + np.float32(0.5 * h), where=g[q] < cap - h)); return out
+        f = g; t = np.float32(tol)
+        if NC.L is not None: f = g = NC.cont(g); b = [np.empty(g.shape, np.float32) for _ in range(2)]
+        for i, s in enumerate((sg,) * n + (1.0,)):
+            if NC.L is not None: f = NC.gauss3(f, None, (s / h,) * 3, _parMap, _slabs, b[i % 2], g, tol); continue      # ならす・戻す を 1 回で
+            v = f = _gauss(f, s / h); _eachSlab(v.shape[0], lambda q: np.clip(v[q], g[q] - t, g[q] + t, out=v[q]))
+    out = np.empty(do.shape, np.float32); _eachSlab(len(do), lambda s: np.copyto(out[s], do[s])); v = out[sl]; _eachSlab(v.shape[0], lambda q: np.copyto(v[q], f[q] + np.float32(0.5 * h), where=g[q] < cap - h)); return out
+
+
+def _bboxOf(fn, n):
+    """fn(z の区間) が返すマスク全体の、0 でない所を含む範囲（_bbox3 と同じ）。塊ごとに同時に"""
+    def job(ab): b = _bbox3(fn(slice(*ab))); return b and (slice(b[0].start + ab[0], b[0].stop + ab[0]),) + b[1:]
+    B = [b for b in _parMap(job, _slabs(0, n, 8)) if b is not None]; return tuple(slice(min(b[i].start for b in B), max(b[i].stop for b in B)) for i in range(3)) if B else None
 
 
 def _eachSlab(n, fn):
@@ -512,9 +561,17 @@ def _eachSlab(n, fn):
 
 def nearestLabel(m, lab, q):
     """q の画素ごとに、m の中でいちばん近い画素のラベル（遠くても正しい）"""
+    if NC.L is not None and lab.dtype == np.int16 and m.any():                          # 22 画素までは距離の計算で（ほとんど全部）。もっと遠い所だけ、点の木で
+        L, d = edtNear({"x": (m, 22.0, lab)}, 1.0)["x"]; v = L[q]; far = d[q] > 22.0
+        if not far.any(): return v
+        z = np.zeros(q.shape, bool); z[tuple(c[far] for c in np.nonzero(q))] = True; v[far] = _nearTree(m, lab, z); return v
+    return _nearTree(m, lab, q)
+
+
+def _nearTree(m, lab, q):
     from scipy import ndimage
     from scipy.spatial import cKDTree
-    P = np.argwhere(m & ~ndimage.binary_erosion(m)); return lab[tuple(P[cKDTree(P).query(np.argwhere(q), workers=-1)[1]].T)]
+    P = np.argwhere(m & ~ndimage.binary_erosion(m)); return lab[tuple(P[cKDTree(P, balanced_tree=False, compact_nodes=False).query(np.argwhere(q), workers=-1)[1]].T)]
 
 
 # ---------------------------------------------------------------- 塗る
@@ -523,18 +580,44 @@ COARSE = ("lab", "near", "nearB", "wBlood", "wTissue", "wOuter", "wBone", "wBone
 BASE = ("B", "wT", "wB", "OB", "AT", "AB", "C0", "C1", "C2", "T0", "T1", "T2")
 
 
+def _lutG(be, v, i, s, par=False):
+    """番号の地図 i を値 v に置きかえてから、ぼかす（1 枚を 1 つのスレッドで。par: 1 枚を分けて同時に）"""
+    if be is not _CPU: return be.gauss(be.lut(v, i), s)
+    if NC.L is not None and i.dtype == np.int16 and 0 <= int(i.min()) and int(i.max()) < len(v): return NC.gauss3(NC.cont(i, np.int16), NC.cont(v), (s,) * 3, *((_parMap, _slabs) if par else (None, None)))
+    from scipy import ndimage
+    q = np.asarray(v, np.float32)[i]; return _gauss(q, s) if par else ndimage.gaussian_filter(q, s)
+
+
+def _ctxC(F, names, tc, K, vis=None):
+    """C の色塗り（hv_paint）に渡す入れ物と、計算が終わるまで持っておく配列"""
+    p = NC.Paint(); keep = [tc]
+    for i, k in enumerate(NC.CH):
+        if k in names and F.get(k) is not None: a = NC.cont(F[k]); keep.append(a); p.map[i] = NC.ptr(a); p.cn = NC.i3(*a.shape, 0)
+    p.tc = tc.c; p.myo, p.fat, p.vm, p.vc, p.outer = float(K["myo"]), float(K["fat"]), K["vm"], K["vc"], int(K["outer"])
+    for k in ("fatCol", "metalCol", "calcCol"): setattr(p, k, (NC.ctypes.c_float * 3)(*K[k]))
+    return p, keep
+
+
+def _runC(p, boxes): import ctypes; r = ctypes.byref(p); _parMap(lambda b: NC.ck(NC.L.hv_paint(r, NC.i3(*b))), boxes)
+
+
+TONE = ("B", "wT", "wB", "bone", "Q", "L", "noCalc", "gate", "metal")
+
+
 def _maps(be, S, vis, col, tcol, tint, outer):
     """臓器ごとの表示・色を、粗い格子の地図にする。S: VRSource の粗い地図（見ている範囲だけ）"""
-    n, nb = S["near"], S["nearB"]; h = S["h"]; k = max(i for i, _, _ in S["organs"]) + 1; v = np.ones(k, np.float32); F = {}
+    n, nb = S["near"], S["nearB"]; h = S["h"]; cpu = be is _CPU; E = (lambda fn: _bySlab(fn, n.shape)) if cpu else (lambda fn: fn(slice(None)))
+    if cpu: n, nb = NC.cont(n, np.int16), NC.cont(nb, np.int16)
+    k = max(i for i, _, _ in S["organs"]) + 1; v = np.ones(k, np.float32); F = {}
     for i, key, _ in S["organs"]: v[i] = 1.0 if vis.get(key, True) else 0.0
-    V = None if v.min() > 0.5 else be.lut(v, n); bone = S["wBone"] is not None; bon = bool(vis.get("bone", False)) and bone
-    if V is not None: V = be.clip((be.gauss(V, 0.8 / h) - 0.5) * 3.0 + 0.5, 0.0, 1.0)
-    one = lambda w, b: S[w] * (1.0 if V is None else V) * (S[b] if bone else 1.0)
+    V = None if v.min() > 0.5 else _lutG(be, v, n, 0.8 / h); bone = S["wBone"] is not None; bon = bool(vis.get("bone", False)) and bone
+    if V is not None: V0 = V; V = E(lambda s: be.clip((V0[s] - 0.5) * 3.0 + 0.5, 0.0, 1.0))
+    one = lambda w, b: E(lambda s: S[w][s] * (1.0 if V is None else V[s]) * (S[b][s] if bone else 1.0))
     F["wB"] = one("wOuter" if outer else "wBlood", "wBone"); F["wT"] = one("wOuter" if outer else "wTissue", "wBoneT")
     if bon: q = S["bNear"]; F["bone"] = be.clip(be.gauss(be.f32(q), 0.8 / h) * 1.6, 0.0, 1.0); ib = S["key"]["bone"]; n, nb = be.where(q, ib, n), be.where(q, ib, nb)
-    C = np.asarray(col, np.float32); TC = np.asarray(tcol, np.float32); from scipy import ndimage
+    C = np.asarray(col, np.float32); TC = np.asarray(tcol, np.float32)
     L = [(f"{nm}{c}", a[:, c], i) for nm, a, i in (("C", C, nb), ("T", TC, n)) for c in range(3)]
-    def paint(q): F[q[0]] = be.gauss(be.lut(q[1], q[2]), 0.9 / h) if be is not _CPU else ndimage.gaussian_filter(q[1][q[2]], 0.9 / h)
+    def paint(q): F[q[0]] = _lutG(be, q[1], q[2], 0.9 / h)
     if be is _CPU: _parMap(paint, L)                                                     # 6 枚を同時に
     else: [paint(q) for q in L]
     if tint:
@@ -545,11 +628,11 @@ def _maps(be, S, vis, col, tcol, tint, outer):
                 for c in range(3): F[f"{nm}{c}"] = be.where(hb, be.arr(np.full((1, 1, 1), float(cc[c]), np.float32)), F[f"{nm}{c}"])
         F["tint"] = be.arr(q)
     if S["metalNear"] is not None and bool(S["metalNear"].any()): F["metal"] = be.gauss(be.f32(S["metalNear"]), 0.6 / h)
-    F["B"] = S["B"]; F["noCalc"] = S["noCalc"]; F["gate"] = be.clip(S["wBlood"] * (S["wBone"] if bone and not bon else 1.0), 0.0, 1.0)
+    F["B"] = S["B"]; F["noCalc"] = S["noCalc"]; F["gate"] = E(lambda s: be.clip(S["wBlood"][s] * (S["wBone"][s] if bone and not bon else 1.0), 0.0, 1.0))
     if S["hasAI"]: F["Q"], F["L"] = S["Q"], S["L"]
     if outer and S.get("fatOn"):                                                         # 自然の色の外観: 心臓の面のすぐ外の脂肪の厚み（CT の値から。肺 = 脂肪より低い値 は数えない）→ 溝の脂肪を黄色く
         q = np.zeros(k, np.float32); q[list(S["fatOn"])] = 1.0; C = S["C"]; fat, myo = S["fat"], S["myo"]
-        w = _sm(be, fat - 45.0, fat - 15.0, C) * (1.0 - _sm(be, myo - 75.0, myo - 45.0, C)); F["FT"] = _sm(be, 0.32, 0.58, be.gauss(w, 4.0 / h)) * be.gauss(be.lut(q, n), 1.2 / h)
+        w = be.gauss(E(lambda s: _sm(be, fat - 45.0, fat - 15.0, C[s]) * (1.0 - _sm(be, myo - 75.0, myo - 45.0, C[s]))), 4.0 / h); q = _lutG(be, q, n, 1.2 / h); F["FT"] = E(lambda s: _sm(be, 0.32, 0.58, w[s]) * q[s])
     return F
 
 
@@ -568,11 +651,13 @@ def compose(src, out, vis, col, tcol, fatCol, metalCol, calcCol, tint=None, ao=0
     def coarse(*r):
         sl_ = tuple(slice(*q) for q in r); P = dict(zip(cb, one.each(cst, *r))); t, _, cm, cc, _ = tone(be, C1[sl_], None if X1 is None else X1[sl_], lambda k: P[k] if k in P else (one(F[k], *r) if k in F else None), K)
         return t, (None if cc is None else be.clip(cc if cm is None else cc + cm, None, 1.0))
-    T1, K1 = _each(be, cs, (one,), coarse, (np.empty(cs, np.float32), np.zeros(cs, np.float32)) if cpu else None); K1 = T1 * 0.0 if K1 is None else K1
-    OB = be.maximum(_sm(be, 132.0, 168.0, T1), K1)
-    if outer: F["AT"] = occlude(be, be.maximum(_sm(be, 60.0, 90.0, T1), K1), h, ao)
-    else: F["AB"] = occlude(be, OB, h, ao); F["AT"] = occlude(be, be.maximum(_sm(be, 55.0, 85.0, T1) * (1.0 - _sm(be, 140.0, 160.0, T1)), K1), h, ao)
-    F["OB"] = _sm(be, 0.05, 0.30, be.gauss(OB, 1.7 / h)); del T1, K1, OB, X1, C1
+    inC = cpu and NC.L is not None and out.flags.c_contiguous and out.dtype == np.uint8
+    if inC: T1, K1 = np.empty(cs, np.float32), np.empty(cs, np.float32); p, keep = _ctxC(F, TONE, one.taps3(), K); q = [NC.cont(C1)] + ([] if X1 is None else [NC.cont(X1), np.ascontiguousarray(X1 > 0.0)]); p.mode = 1; p.hu = NC.ptr(q[0]); p.T, p.K, p.on = NC.ptr(T1), NC.ptr(K1), NC.i3(*cs, 0); p.hard, p.hc = (None, None) if X1 is None else (NC.ptr(q[1]), NC.ptr(q[2], bool)); _runC(p, _boxes(cs, TILE)); del p, keep, q
+    else: T1, K1 = _each(be, cs, (one,), coarse, (np.empty(cs, np.float32), np.zeros(cs, np.float32)) if cpu else None); K1 = T1 * 0.0 if K1 is None else K1
+    E = (lambda fn: _bySlab(fn, cs)) if cpu else (lambda fn: fn(slice(None))); OB = E(lambda s: be.maximum(_sm(be, 132.0, 168.0, T1[s]), K1[s]))
+    if outer: F["AT"] = occlude(be, E(lambda s: be.maximum(_sm(be, 60.0, 90.0, T1[s]), K1[s])), h, ao)
+    else: F["AB"] = occlude(be, OB, h, ao); F["AT"] = occlude(be, E(lambda s: be.maximum(_sm(be, 55.0, 85.0, T1[s]) * (1.0 - _sm(be, 140.0, 160.0, T1[s])), K1[s])), h, ao)
+    OB = be.gauss(OB, 1.7 / h); F["OB"] = E(lambda s: _sm(be, 0.05, 0.30, OB[s])); del T1, K1, OB, X1, C1
     # 細かい格子
     B = (1.0, 1.0, 1.0) if src.nz > 1 or src.sp[0] < 1.0 else (1.0 / 3.0, 1.0, 1.0); G3 = (g,) * 3; sg = lambda mm, least: tuple(mm / s if mm / s >= least else 0.0 for s in src.sp)
     rc = P_(be, cs, (h,) * 3, shp, G3, off=off - c0); rf = P_(be, src.shape, src.sp, shp, G3, B, off, sg(0.5 * g, 0.7)); bon = "bone" in F      # 元の CT より粗く焼く時（体幹の CT・弱い GPU）は、先にその分だけならす
@@ -593,12 +678,12 @@ def compose(src, out, vis, col, tcol, fatCol, metalCol, calcCol, tint=None, ao=0
             cf = [be.where(m, float(cc[c]), v) for c, v in enumerate(cf)]
         cf = be.stack([be.gauss(v, 0.45 / h2) for v in cf]); rn = Pull(be, tuple(nb.shape), (h2,) * 3, shp, G3, off=off - np.array(a) * h2)
     if cpu:
-        st = be.stack([F[k] for k in base]); act = np.maximum(F["wT"], F["wB"]) > 1e-3
+        st = None if inC else be.stack([F[k] for k in base]); act = np.maximum(F["wT"], F["wB"]) > 1e-3
         if bon: act |= F["bone"] > 1e-3
         hc = (S["hardC"] & (F["gate"] > 1e-3)) if hard else None
         if hc is not None: act |= hc
         ai = F["Q"] > 1e-3 if "Q" in F else None; bb = F["bone"] > 1e-3 if bon else None; mm = F["metal"] > 1e-3 if "metal" in F else None; tt = F["tint"] > 0 if "tint" in F else None
-        ed = _tiles(shp, TILE); [_ready(q, ed) for q in (rc, rf, rx, rb) if q is not None]
+        ed = _tiles(shp, TILE); [_ready(q, ed) for q in (rc, rf, rx, rb) if q is not None and not inC]
         sp = [[slice(*rc.span(i, *r)) for r in ed[i]] for i in range(3)]; jobs = []
         for a, z in zip(sp[0], ed[0]):
             az = act[a]; fz = bool(az.any())
@@ -616,7 +701,12 @@ def compose(src, out, vis, col, tcol, fatCol, metalCol, calcCol, tint=None, ao=0
             X = rx(hd, z, y, x) if has(hc) else None
             def store(i, v): v = np.clip(v, 0.0, 255.0); o[..., i] = v
             _paint(_CPU, H, X, G, K, store)
-        src.info["tiles"] = (len(jobs), len(ed[0]) * len(ed[1]) * len(ed[2])); _parMap(job, jobs); return out
+        src.info["tiles"] = (len(jobs), len(ed[0]) * len(ed[1]) * len(ed[2])); src.info["c"] = inC
+        if inC:
+            p, keep = _ctxC(F, BASE + TONE + ("tint", "FT"), rc.taps3(), K); q = [NC.cont(hu), NC.cont(hd), None if hc is None else NC.cont(hc, bool)]; p.hu, p.hard, p.hc = NC.ptr(q[0]), NC.ptr(q[1]), NC.ptr(q[2]); p.fn = NC.i3(*q[0].shape, 0); p.tf, p.tx = rf.taps3().c, rx.taps3().c; p.out, p.on = NC.ptr(out), NC.i3(*shp, 0)
+            if rb is not None: p.tb = rb.taps3().c
+            _runC(p, [z + y + x for z, y, x, _ in jobs]); return out
+        _parMap(job, jobs); return out
     import torch
     with torch.no_grad():
         free = be.free(); n = max(4, min(shp[0], int(min(0.5 * free, WORK) / (shp[1] * shp[2] * 4.0 * 40.0)))); y, x = (0, shp[1]), (0, shp[2]); st = be.stack([F[k] for k in base])

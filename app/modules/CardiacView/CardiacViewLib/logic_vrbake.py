@@ -36,6 +36,7 @@ def noiseHU(a, m):
 
 def edgeKeep(a, size, eps):
     """縁を残してざらつきだけをならす（ガイデッドフィルタ。a は float32）。eps = ざらつきとみなす分散（HU²）"""
+    if NC.L is not None and a.dtype == np.float32 and max(size) < 64 and all(int(n) % 2 for n in size): a = NC.cont(a); o = np.empty(a.shape, np.float32); _parMap(lambda ab: NC.ck(NC.L.hv_edgekeep(NC.ptr(a), NC.ptr(o), NC.i3(*a.shape), NC.i3(*size), float(eps), *ab)), _slabs(0, a.shape[0], 8)); return o
     m = _box(a, size); v = _box(a * a, size) - m * m; np.maximum(v, 0.0, out=v)
     k = v / (v + np.float32(eps)); del v
     b = _box(m * (1.0 - k), size); del m
@@ -87,7 +88,7 @@ def metalGroups(hu, sp, lab, h, right, bone, calcT, near=None, metalHU=2000.0):
     P = _parMap(lambda ab: [p + (ab[0] if i == 0 else 0) for i, p in enumerate(np.nonzero(hu[ab[0]:ab[1]] >= calcT))], _slabs(0, hu.shape[0], 4)); P = tuple(np.concatenate([q[i] for q in P]) for i in range(3)); v = hu[P]; c = tuple(np.clip(np.rint(p * s / h).astype(int), 0, n - 1) for p, s, n in zip(P, sp, lab.shape)); ok = Z[c]; v = v[ok]; c = tuple(p[ok] for p in c)
     if not (v >= metalHU).any(): return near
     a = np.zeros(lab.shape, np.int32); b = a.copy(); np.add.at(a, c, 1); q = v >= metalHU; np.add.at(b, tuple(p[q] for p in c), 1)
-    G, n = ndimage.label(_withinMM(a > 0, 2.5, h), structure=np.ones((3, 3, 3))); on = a > 0; g = G[on]; va, vb = (np.bincount(g, weights=u[on], minlength=n + 1) for u in (a, b))
+    G, n = _label26(_withinMM(a > 0, 2.5, h)); on = a > 0; g = G[on]; va, vb = (np.bincount(g, weights=u[on], minlength=n + 1) for u in (a, b))
     good = (vb * float(np.prod(sp)) >= 3.0) & (vb >= 0.04 * np.maximum(va, 1)); good[0] = False; m = good[G] & on
     if not m.any(): return near
     m = _withinMM(m, 2.5, h); return m if near is None else m | near
@@ -121,10 +122,10 @@ class VRSource:
         sp = self.sp0.copy(); a = np.asarray(hu); calcT = max(650.0, self.bL + 250.0); self.calcT = calcT
         f = self.mg = self.mg or self.merge(sp, self.fine)
         if f != [1, 1, 1]: a, hard = _shrink(a, f, calcT, f != self.merge(sp, self.fine)); sp = sp * f; self.off = (np.array(f) - 1) / 2.0 * self.sp0
-        else: a = a.astype(np.float32); hard = a >= calcT; self.off = np.zeros(3)
-        np.clip(a, self.fat - 60.0, calcT + 100.0, out=a)                               # 空気は脂肪の少し下でそろえる（肺との境目が 1 画素より急になると、面に縞が出る）
+        else: a = VC._bySlab(lambda s: hu[s], a.shape); hard = VC._bySlab(lambda s: a[s] >= calcT, a.shape, bool); self.off = np.zeros(3)
+        VC._eachSlab(len(a), lambda s: np.clip(a[s], self.fat - 60.0, calcT + 100.0, out=a[s]))                               # 空気は脂肪の少し下でそろえる（肺との境目が 1 画素より急になると、面に縞が出る）
         q = a[::max(1, a.shape[0] // 64)]; self.noise = noiseHU(q, (q > self.myo - 60) & (q < calcT - 100)); self.info["noise"] = round(self.noise, 1)      # 64 枚も見れば足りる
-        size = [max(1, 2 * int(round(1.3 / s)) + 1) if s < 2.6 else 1 for s in sp]; eps = (1.6 * max(self.noise, 4.0)) ** 2; n = self.nz0 or (int(round(sp[0] / 0.9)) if sp[0] > 1.6 else 1); cut = (self.fat - 60.0, self.bL + 80.0); last = (0.35 * self.sp0[0] / (sp[0] / n) / 2.0, 0.4, 0.4); hard = hard.astype(np.float32)
+        size = [max(1, 2 * int(round(1.3 / s)) + 1) if s < 2.6 else 1 for s in sp]; eps = (1.6 * max(self.noise, 4.0)) ** 2; n = self.nz0 or (int(round(sp[0] / 0.9)) if sp[0] > 1.6 else 1); cut = (self.fat - 60.0, self.bL + 80.0); last = (0.35 * self.sp0[0] / (sp[0] / n) / 2.0, 0.4, 0.4); h0 = hard; hard = VC._bySlab(lambda s: h0[s], h0.shape); del h0
         be = VC.gpuBackend(1000 + a.size * n * 4 * 9 / 1e6)
         if be is not None:
             try:
@@ -139,7 +140,7 @@ class VRSource:
             except Exception as e: print("VR の下ごしらえ（GPU）→ CPU で:", e); be = None; self._dev = {}; VC.gpuFree()
         if be is None:
             a = edgeKeep(a, size, eps)
-            if n > 1: a, hard = fillSlices(a, n, float(sp[1]), *cut, hard, need=self._seen(a.shape, sp)); a = _gauss(a, last)      # 最後は、つないだ所の折れ目をならす
+            if n > 1: a, hard = fillSlices(a, n, float(sp[1]), *cut, hard, need=self._seen(a.shape, sp)); a = _gaussF(a, last)      # 最後は、つないだ所の折れ目をならす
             shp = a.shape
         if n > 1: sp[0] = sp[0] / n
         self._hu, self._hard, self.sp, self.nz, self.shape = a, hard, sp, n, shp; self.__dict__.pop("_inn", None)
@@ -188,7 +189,7 @@ class VRSource:
         if be is not None:
             try: return VC.Pull(be, self.shape, self.sp, n, (self.h,) * 3, B)(D[k], *((0, m) for m in n)).cpu().numpy()
             except Exception as e: print("VR の粗い地図（GPU）→ CPU で:", e)
-        a = getattr(self, k); r = VC._PULL(VC._CPU, a.shape, self.sp, self.lab.shape, (self.h,) * 3, B); return VC._each(VC._CPU, self.lab.shape, (r,), lambda *q: (r(a, *q),), (np.empty(self.lab.shape, np.float32),))[0]
+        a = getattr(self, k); return VC._PULL(VC._CPU, a.shape, self.sp, self.lab.shape, (self.h,) * 3, B).whole(a)
 
     # ---- 臓器ごとの血液の濃さ（造影のむら・左右の差）
     def _levels(self):
@@ -211,32 +212,32 @@ class VRSource:
     # ---- 描く範囲・いちばん近い臓器・冠動脈
     def _regions(self):
         from scipy import ndimage
-        lab = self.lab.astype(np.int16).copy(); h = self.h; C = self.C; art = (C - self.myo) / max(self.bL - self.myo, 20.0)
+        lab = self.lab.astype(np.int16).copy(); h = self.h; C = self.C; f4 = np.float32; E = lambda fn, t=np.float32: VC._bySlab(fn, lab.shape, t); isin = lambda ks, a=None: E(lambda s: np.isin((lab if a is None else a)[s], ks), bool); art = E(lambda s: (C[s] - self.myo) / max(self.bL - self.myo, 20.0))      # E: 要素ごとの式を、塊に分けて同時に計算する
         ids = lambda *ks: [self.key[k] for k in ks if k in self.key]
         if "cor" in self.key and not self.info["ai"].count("lv"):
             # ラベルの外（と、造影の入っていない部屋の中）の、動脈と同じ濃さの物を分ける: 肺の血管の続き → 肺動脈・肺静脈、心臓の表面の細い物 → 冠動脈など、部屋の縁のはみ出し → そのまま（いちばん近い臓器）
-            low = np.isin(lab, [i for i, k, s_ in self.organs if s_ and self.trust.get(k, 1.0) < 0.3]); lung = np.isin(lab, ids("pa", "pv")); real = (lab > 0) & ~low
-            c = (art > 0.42) & ~real & ~_withinMM(real, 0.8, h)
+            low = isin([i for i, k, s_ in self.organs if s_ and self.trust.get(k, 1.0) < 0.3]); lung = isin(ids("pa", "pv")); real = E(lambda s: (lab[s] > 0) & ~low[s], bool); w = _withinMM(real, 0.8, h)
+            c = E(lambda s: (art[s] > 0.42) & ~real[s] & ~w[s], bool)
             if self.bone is not None: c &= ~_withinMM(self.bone, 4.0, h)
             if c.any():
-                l, n = ndimage.label(c, structure=np.ones((3, 3, 3))); sz = np.bincount(l.ravel(), minlength=n + 1); near = lambda m, r: np.bincount(l[_withinMM(m, r, h) & c], minlength=n + 1)
-                dr = VC.edtNear({"r": (real, 4.0, None)}, h)["r"]; far = np.bincount(l[(dr > 3.0) & c], minlength=n + 1)
+                l, n = _label26(c); sz = _countBy(l, n); near = lambda m, r: _countBy(l, n, _withinMM(m, r, h) & c)
+                dr = VC.edtNear({"r": (real, 4.0, None)}, h)["r"]; far = _countBy(l, n, E(lambda s: (dr[s] > 3.0) & c[s], bool))
                 core = ~_withinMM(~c, 3.2, h); fat = _withinMM(core, 3.4, h) & c if core.any() else core      # 太い所（部屋・大血管の続き）
-                hs = near(np.isin(lab, ids("lv", "myo", "rv", "ra", "la")), 9.0); isLung = np.zeros(n + 1, bool)
-                if lung.any(): isLung = (near(lung, 2.5) > 0) & (near(np.isin(lab, ids("ao")), 2.5) == 0)
+                hs = near(isin(ids("lv", "myo", "rv", "ra", "la")), 9.0); isLung = np.zeros(n + 1, bool)
+                if lung.any(): isLung = (near(lung, 2.5) > 0) & (near(isin(ids("ao")), 2.5) == 0)
                 isLow = (near(low, 2.2) > 0.3 * sz) & ~isLung if low.any() else np.zeros(n + 1, bool)          # 造影の薄い部屋に広くくっついている塊は、その部屋の続き（右心耳など）。冠動脈は脂肪で離れている
                 cor = (sz * h ** 3 >= 40.0) & (far > 0.2 * sz) & (hs > 0.4 * sz) & ~isLung & ~isLow; cor[0] = isLung[0] = isLow[0] = False
-                if isLow.any(): q = isLow[l] & (lab == 0); lab[q] = VC.nearestLabel(low, lab, q)
-                if isLung.any(): q = isLung[l] & (dr > 1.8) & (lab == 0); lab[q] = VC.nearestLabel(lung, lab, q)
-                q = cor[l] & ~fat & ((dr > 1.6) | low)
+                if isLow.any(): q = E(lambda s: isLow[l[s]] & (lab[s] == 0), bool); lab[q] = VC.nearestLabel(low, lab, q)
+                if isLung.any(): q = E(lambda s: isLung[l[s]] & (dr[s] > 1.8) & (lab[s] == 0), bool); lab[q] = VC.nearestLabel(lung, lab, q)
+                q = E(lambda s: cor[l[s]] & ~fat[s] & ((dr[s] > 1.6) | low[s]), bool)
                 if fat.any():                                                                                # 太い物のまわりに残った薄い殻は、血管ではない（右心耳の上に黄色い帽子が付いた）
-                    core = q & ~_withinMM(fat, 2.2, h); l2, n2 = ndimage.label(core, structure=np.ones((3, 3, 3))); z2 = np.bincount(l2.ravel(), minlength=n2 + 1) * h ** 3 >= 30.0; z2[0] = False; q &= _withinMM(z2[l2], 2.2, h)
-                q = _withinMM(q, 1.0, h) & (art > 0.25) & ~real & ~fat; lab[q] = self.key["cor"]
+                    core = q & ~_withinMM(fat, 2.2, h); l2, n2 = _label26(core); z2 = _countBy(l2, n2) * h ** 3 >= 30.0; z2[0] = False; q &= _withinMM(E(lambda s: z2[l2[s]], bool), 2.2, h)
+                w = _withinMM(q, 1.0, h); q = E(lambda s: w[s] & (art[s] > 0.25) & ~real[s] & ~fat[s], bool); lab[q] = self.key["cor"]
         # 距離の計算は 1 つずつが重く、互いに関係が無い → 先に元になる形を全部作って、同時に計算する（答えは順に計算した時と同じ）
-        self.lab2 = lab; soft = _gauss((lab > 0).astype(np.float32), 1.6 / h) > 0.45; f4 = np.float32
-        ok = [i for i, k, s_ in self.organs if s_ and self.trust.get(k, 1.0) >= 0.5]; real = np.isin(lab, ok); low = np.isin(lab, [i for i, k, s_ in self.organs if s_ and i not in ok]); cor = lab == self.key.get("cor", -1)
-        hrt = (lab > 0) & ~np.isin(lab, ids("ao", "br", "pa", "pv", "vc")); bone = self.bone if self.bone is not None and self.bone.any() else None
-        st = (art > 0.55) & (soft | cor | _withinMM(soft | cor, 12.0, h))
+        self.lab2 = lab; has = E(lambda s: lab[s] > 0); soft = _gaussF(has, 1.6 / h) > 0.45
+        ok = [i for i, k, s_ in self.organs if s_ and self.trust.get(k, 1.0) >= 0.5]; real = isin(ok); low = isin([i for i, k, s_ in self.organs if s_ and i not in ok]); cor = lab == self.key.get("cor", -1)
+        hrt = E(lambda s: (lab[s] > 0) & ~np.isin(lab[s], ids("ao", "br", "pa", "pv", "vc")), bool); bone = self.bone if self.bone is not None and self.bone.any() else None
+        q = soft | cor; w = _withinMM(q, 12.0, h); st = E(lambda s: (art[s] > 0.55) & (q[s] | w[s]), bool)
         if self.bone is not None: st &= ~_withinMM(self.bone, 3.0, h)
         J = {"lab": (lab > 0, 20.0, lab), "soft": (soft | cor, 13.0, None)}                # r: その先は使わない
         if real.any(): J["real"] = (real, 20.0, lab)
@@ -245,49 +246,56 @@ class VRSource:
         J["labIn"] = (lab == 0, 9.0, None); J["softIn"] = (~(soft | cor), 9.0, None)
         if st.any(): J["st"] = (st, 4.0, None)
         if bone is not None: J["bone"] = (bone, 5.0, None)
-        R = VC.edtNear(J, h); self.near, d = R.pop("lab"); self.near[d > 18.0] = 0
+        R = VC.edtNear(J, h); near, d = R.pop("lab"); self.near = near; VC._eachSlab(len(lab), lambda s: np.copyto(near[s], 0, where=d[s] > 18.0))
         be = VC.gpuBackend(lab.size * 40 / 1e6 + 200); ev = {q: VC.evenDist(d if q == "lab" else R[q], R.pop(q + "In"), h, be=be) for q in ("lab", "soft", "hrt") if q + "In" in R}      # ふちの段々をならした距離（中で同時に計算する）
-        if "hrt" in R: R["hrt"] = np.clip((5.0 - ev["hrt"]) / 2.0, 0, 1)
+        if "hrt" in R: R["hrt"] = E(lambda s: np.clip((5.0 - ev["hrt"][s]) / 2.0, 0, 1))
         # 内側の面の色（nearB）: いちばん近い「血液の入る臓器」。心筋のラベルは数えない（右室の内側に心筋の色が混ざる）
         self.nearB = self.near.copy(); dr = None
         if "real" in R: self.nearB, dr = R.pop("real")
         if low.any():                                                                  # 造影された部屋の方を 1.5 mm 優先（AI の形で補った部屋の色が、左房・大動脈の内側に斑に出る）
-            nl, dl = R.pop("low"); q = np.ones(lab.shape, bool) if dr is None else ~((dr < dl + 1.5) & ~low | (dr < 1.1 * h)); self.nearB[q] = nl[q]; del dl, nl
-            if dr is not None: q = ((lab == 0) & (dr < d + 1.5) & (dr < 18.0)) | (low & (dr < 1.1 * h)); self.near[q] = self.nearB[q]
+            nl, dl = R.pop("low"); nB = self.nearB
+            def pick(s):
+                if dr is None: nB[s] = nl[s]; return
+                np.copyto(nB[s], nl[s], where=~((dr[s] < dl[s] + 1.5) & ~low[s] | (dr[s] < 1.1 * h))); np.copyto(near[s], nB[s], where=((lab[s] == 0) & (dr[s] < d[s] + 1.5) & (dr[s] < 18.0)) | (low[s] & (dr[s] < 1.1 * h)))
+            VC._eachSlab(len(lab), pick); del pick, dl, nl, nB
         del dr; ds = R.pop("soft")
-        self.wBlood = np.clip((12.0 - ds) / 3.0, 0, 1).astype(f4); self.wTissue = np.clip((5.5 - ev["soft"]) / 2.5, 0, 1).astype(f4); del ds
+        self.wBlood = E(lambda s: np.clip((12.0 - ds[s]) / 3.0, 0, 1)); self.wTissue = E(lambda s: np.clip((5.5 - ev["soft"][s]) / 2.5, 0, 1)); del ds
         # 外観: 心臓は 5 mm まで、血管は壁の厚さだけ（まわりの食道・胸膜を殻のように付けない）。ラベルの先へ続く血管は、ふちまで残す（中だけ残すと、先が点々になる）
-        w = np.clip((3.4 - ev["lab"]) / 1.6, 0, 1); del ev
-        if "hrt" in R: w = np.maximum(w, R.pop("hrt"))
-        if "st" in R: w = np.maximum(w, self.wBlood * np.clip((3.3 - R.pop("st")) / 1.2, 0, 1))
-        self.wOuter = w.astype(f4); del w, hrt, st
+        def rim(s):
+            w = np.clip((3.4 - ev["lab"][s]) / 1.6, 0, 1); w = np.maximum(w, R["hrt"][s]) if "hrt" in R else w
+            return np.maximum(w, self.wBlood[s] * np.clip((3.3 - R["st"][s]) / 1.2, 0, 1)) if "st" in R else w
+        self.wOuter = E(rim); del ev, hrt, st; R.pop("hrt", None); R.pop("st", None)
         if bone is not None:
-            db = R.pop("bone"); w = np.clip((db - 1.0) / 2.0, 0, 1).astype(f4); self.bNear = (db < 3.5) & (lab == 0)
-            self.wBone = np.maximum(w, _gauss((lab > 0).astype(f4), 0.8 / h))                        # 背骨に接する大動脈は削らない（血液: ラベルの中 / 壁: ラベルから 3 mm まで）
-            self.wBoneT = np.maximum(w, np.where(self.bone & (lab == 0), 0.0, np.clip((3.0 - d) / 1.5, 0, 1)).astype(f4))
+            db = R.pop("bone"); w = E(lambda s: np.clip((db[s] - 1.0) / 2.0, 0, 1)); self.bNear = E(lambda s: (db[s] < 3.5) & (lab[s] == 0), bool); g = _gaussF(has, 0.8 / h)
+            self.wBone = E(lambda s: np.maximum(w[s], g[s]))                        # 背骨に接する大動脈は削らない（血液: ラベルの中 / 壁: ラベルから 3 mm まで）
+            self.wBoneT = E(lambda s: np.maximum(w[s], np.where(self.bone[s] & (lab[s] == 0), 0.0, np.clip((3.0 - d[s]) / 1.5, 0, 1)).astype(f4)))
         else: self.wBone = self.wBoneT = None; self.bNear = None
         del d
         blood = np.array([0.0] * (max(i for i, _, _ in self.organs) + 1)); bl = np.full(len(blood), self.bL); tr = np.ones(len(blood))
         for i, k, side in self.organs:
             if side: blood[i] = 1.0
             if k in self.level: bl[i] = max(self.level[k], self.myo + 25.0); tr[i] = self.trust[k]
-        n = self.near; ai = (blood * (tr < 1.0))[self.lab2] > 0; self.L = np.zeros(self.lab.shape, np.float32)
-        if ai.any(): self.L = _gauss((ai & ~_withinMM((blood * (tr >= 1.0))[self.lab2] > 0, 2.2, h)).astype(np.float32), 1.3 / h)     # AI の形で補う部屋は、造影された部屋との間に壁を残す（くっつけると、心房中隔に穴が開いて向こうの色が見える）
-        self.B = _gauss(bl[self.nearB].astype(np.float32), 3.0 / h); self.Q = 1.0 - _gauss(tr[n].astype(np.float32), 2.0 / h)
+        n = self.near; t = blood * (tr < 1.0) > 0; ai = E(lambda s: t[lab[s]], bool); self.L = np.zeros(self.lab.shape, np.float32)
+        if ai.any(): self.L = _gaussF((ai & ~_withinMM((blood * (tr >= 1.0))[self.lab2] > 0, 2.2, h)).astype(np.float32), 1.3 / h)     # AI の形で補う部屋は、造影された部屋との間に壁を残す（くっつけると、心房中隔に穴が開いて向こうの色が見える）
+        self.B = VC._lutG(VC._CPU, bl.astype(f4), self.nearB, 3.0 / h, True); self.Q = VC._lutG(VC._CPU, tr.astype(f4), n, 2.0 / h, True); np.subtract(1.0, self.Q, out=self.Q)
         self.hasAI = bool(self.Q.max() > 0.02)
-        ven = np.isin(n, [self.key[k] for k in ("rv", "ra", "pa", "vc") if k in self.key]); self.noCalc = _gauss(ven.astype(np.float32), 1.0 / h)     # 濃い造影剤が流れ込む右心系・静脈は、石灰化にしない
+        ven = np.zeros(len(blood), f4); ven[ids("rv", "ra", "pa", "vc")] = 1.0; self.noCalc = VC._lutG(VC._CPU, ven, n, 1.0 / h, True)     # 濃い造影剤が流れ込む右心系・静脈は、石灰化にしない
 
     def compose(self, out, vis, col, tcol, fatCol, metalCol, calcCol, tint=None, ao=0.75, outer=False, grid=None):
         """out（z,y,x,4 の uint8。形は self.oshape、grid = self.grid(範囲) を渡す時はその形）に、色（影を焼き込み済み）と目盛り t を書く。col・tcol: 臓器の番号 → 血液と内側の面の色・組織（厚い壁・心筋・血栓）の色。
         どちらの色にするかは、その点の濃さでなく、すぐ近く（約 2 mm）に血液があるかで決める（濃さで決めると、面を通り抜ける深さで色が変わり、木目・等高線のような波紋が出る）。outer: 外観用の影"""
         if getattr(self, "hardC", None) is None:                                        # 硬い画素のある所（粗い格子。1 画素広げておく）と、その割合
-            from scipy import ndimage
-            D = getattr(self, "_dev", None) or {}; q = None
+            D = getattr(self, "_dev", None) or {}; q = None; m = np.zeros(self.lab.shape, bool)
             if "hard" in D:
                 try: q = tuple((D["hard"] > 0.05).nonzero().cpu().numpy().T)
                 except Exception as e: print("VR の硬い所（GPU）→ CPU で:", e)
-            if q is None: q = np.nonzero(self.hard > 0.05)
-            m = np.zeros(self.lab.shape, bool); m[tuple(np.clip(np.rint(p * s / self.h).astype(int), 0, n - 1) for p, s, n in zip(q, self.sp, m.shape))] = True; self.hardC = ndimage.binary_dilation(m, structure=np.ones((3, 3, 3))); self.X1 = self._coarse("hard")
+            if q is None and NC.L is not None:
+                a = NC.cont(self.hard); i = [np.clip(np.rint(np.arange(k) * s / self.h), 0, n - 1).astype(np.int32) for k, s, n in zip(a.shape, self.sp, m.shape)]; n3, c3 = NC.i3(*a.shape), NC.i3(*m.shape)
+                _parMap(lambda ab: NC.ck(NC.L.hv_mark(NC.ptr(a), n3, 0.05, *(NC.ptr(k) for k in i), NC.ptr(m), c3, *ab)), _slabs(0, len(a), 8))
+            else:
+                from scipy import ndimage
+                q = np.nonzero(self.hard > 0.05) if q is None else q; m[tuple(np.clip(np.rint(p * s / self.h).astype(int), 0, n - 1) for p, s, n in zip(q, self.sp, m.shape))] = True; m = ndimage.binary_dilation(m, structure=np.ones((3, 3, 3)))
+            self.hardC = m; self.X1 = self._coarse("hard")
         a = (self, out, vis, col, tcol, fatCol, metalCol, calcCol, tint, ao, outer, grid); be = VC.gpuBackend()
         if be is not None:
             try: VC.compose(*a, be=be); self.info["by"] = "gpu"; VC.gpuFree(); return out

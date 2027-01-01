@@ -5,3 +5,7 @@
 *.md text eol=lf
 *.ico binary
 *.png binary
+*.c text eol=lf
+*.dll binary
+*.so binary
+*.dylib binary

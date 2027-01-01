@@ -23,7 +23,7 @@ def _closeMM(m, r, sp):
 def _keepBig(m, minVox, touch=None, frac=0.0, core=None):
     """minVox 以上のかたまりだけ残す（touch があれば、frac より多くがその中にあるものだけ。core があれば、それを含むものだけ）"""
     from scipy import ndimage
-    lab, n = ndimage.label(m, structure=np.ones((3, 3, 3)))
+    lab, n = _label26(m)
     if n == 0: return m
     c = np.bincount(lab.ravel(), minlength=n + 1); keep = c >= minVox; keep[0] = False
     if touch is not None: keep &= np.bincount(lab[touch & m], minlength=n + 1) > frac * c
@@ -38,7 +38,7 @@ def _aroundLumen(metal, lum, sp, info=None):
     from scipy.spatial import ConvexHull
     out = np.zeros_like(metal); m = metal & _withinMM(lum, 3.0, sp)
     if not m.any(): return out
-    lab, n = ndimage.label(_withinMM(m, 6.0, sp), structure=np.ones((3, 3, 3))); lab = np.where(m, lab, 0); ml = float(np.prod(sp)) / 1000.0
+    lab, n = _label26(_withinMM(m, 6.0, sp)); lab = np.where(m, lab, 0); ml = float(np.prod(sp)) / 1000.0
     for i, bx in enumerate(ndimage.find_objects(lab, max_label=n), 1):
         if bx is None: continue
         g = lab[bx] == i; q = np.argwhere(g) * sp

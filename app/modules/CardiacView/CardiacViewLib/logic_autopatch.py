@@ -56,7 +56,7 @@ class AutoPatchMixin:
         if hole:                                                          # 欠損: 造影された血液のつながりのうち、左室にも右室にも接しているもの（ラベルの外の所）
             thr = myo + 0.55 * (bl - myo)
             C = (A > thr) & (dlab <= 6) & (drab <= 6)
-            lab, n = ndimage.label(C, structure=np.ones((3, 3, 3)))
+            lab, n = _label26(C)
             both = (set(np.unique(lab[ndimage.binary_dilation(lv) & C])) & set(np.unique(lab[ndimage.binary_dilation(rv) & C]))) - {0}
             out["hole"] = np.isin(lab, list(both)) & ~lv & ~rv if both else np.zeros_like(C)
         return out
@@ -126,7 +126,7 @@ class AutoPatchMixin:
         inHole = np.bincount(labP.ravel(), weights=dHole.ravel(), minlength=nP + 1) / sz
         isChg = big & (inThin < 0.5) & (inHole < 0.5)                         # 術後に新しく薄くなった所
         chg = isChg[labP]; same = (big & ~isChg)[labP]                         # もとから薄い・欠損のまま
-        labH, nH = ndimage.label(preHole, structure=np.ones((3, 3, 3))); sameD = ndimage.binary_dilation(same, iterations=tol)
+        labH, nH = _label26(preHole); sameD = ndimage.binary_dilation(same, iterations=tol)
         cH = np.maximum(np.bincount(labH.ravel(), minlength=nH + 1), 1)
         isClosed = np.bincount(labH.ravel(), weights=sameD.ravel(), minlength=nH + 1) / cH < 0.3; isClosed[0] = False
         return isClosed[labH] | chg                                            # 術前の欠損のうち、術後に閉じた所 ＋ 新しく薄くなった所
@@ -150,7 +150,7 @@ class AutoPatchMixin:
         thickNote = (f"\n⚠ {'・'.join(thick)} のスライスが厚いので、{self.PATCH_THIN_MM:.0f} mm の薄い所を見分けにくく、結果は参考程度です（1 mm 以下の CT がおすすめ）") if thick else ""
         P = self._thinPartition(post, hcPost, w=self.PATCH_THIN_MM)
         thin = P["thin"]; Mp = P["M"]; gsp = np.asarray(P.get("sp", [0.45] * 3), float); vox = float(np.prod(gsp))
-        labP, nP = ndimage.label(thin, structure=np.ones((3, 3, 3)))
+        labP, nP = _label26(thin)
         cnt = np.bincount(labP.ravel(), minlength=nP + 1)                     # かたまりごとの大きさ（前はかたまりの数だけ格子全体をなめていた）
         big = cnt * vox >= 3; big[0] = False
         mode = "術後のみ"; note = ""; warn = ""                                # warn = 結果の後ろに出す ⚠ の文
@@ -173,7 +173,7 @@ class AutoPatchMixin:
             patch = big[labP]
         patch = ndimage.binary_closing(ndimage.binary_dilation(patch, iterations=2), iterations=7)      # 0.9 mm ふくらませて 3 mm の隙間を埋める
         patch = ndimage.binary_fill_holes(patch)
-        lp, k = ndimage.label(patch, structure=np.ones((3, 3, 3))); sz = np.bincount(lp.ravel()) * vox; sz[0] = 0
+        lp, k = _label26(patch); sz = np.bincount(lp.ravel()) * vox; sz[0] = 0
         keep = np.nonzero(sz >= 20)[0]; patch = np.isin(lp, keep)
         if not patch.any(): return f"パッチらしい所は見つかりませんでした（{mode}）" + warn + thickNote
         status("パッチ: 面を作っています…")

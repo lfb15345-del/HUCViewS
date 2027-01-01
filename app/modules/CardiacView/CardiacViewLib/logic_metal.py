@@ -67,7 +67,7 @@ class MetalMixin:
         wire = (sub >= self.METAL_HU) & nearS
         if not wire.any(): return None
         vox = float(np.prod(src.GetSpacing()))
-        lab, n = ndimage.label(wire, structure=np.ones((3, 3, 3)))
+        lab, n = _label26(wire)
         sizes = np.bincount(lab.ravel(), minlength=n + 1) * vox
         keep = sizes >= 2.0; keep[0] = False
         wire = keep[lab]
@@ -208,7 +208,7 @@ class MetalMixin:
         calc = (sub >= calcT) & (sub < self.METAL_HU) & nearS
         del nearS
         if metal.any() and calc.any():                           # 金属（ステントの線など）につながっている「石灰化」は、厚いスライスでぼけた金属 → 人工物にまとめる
-            lc, nc = ndimage.label(calc, structure=np.ones((3, 3, 3)))
+            lc, nc = _label26(calc)
             touch = np.unique(lc[ndimage.binary_dilation(metal, iterations=2) & calc]); touch = touch[touch > 0]
             if len(touch):
                 mv = np.isin(lc, touch); metal |= mv; calc &= ~mv
@@ -223,7 +223,7 @@ class MetalMixin:
             return tuple(slice(max(0, q.min() - mg), min(m.shape[i], q.max() + 1 + mg)) for i, q in enumerate(r))
         def clean(m, min_mm3):
             sl = bbox(m); sm = m[sl]                              # 候補のある範囲だけで数える（速い）
-            lab, n = ndimage.label(sm, structure=np.ones((3, 3, 3)))
+            lab, n = _label26(sm)
             sizes = np.bincount(lab.ravel(), minlength=n + 1) * vox
             keep = sizes >= min_mm3; keep[0] = False
             out = np.zeros_like(m); out[sl] = keep[lab]

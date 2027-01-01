@@ -84,7 +84,7 @@ class CoreMixin:
                     # ラベル付き血管につながる成分だけ残す（骨片・ノイズ除去）
                     allv = self._segmentMaskArray(segNode, work, tuple(k for _, keys, _ in common.VESSEL_GROUPS for k in keys))
                     if allv is not None:
-                        lab, nlab = ndimage.label(binary, structure=np.ones((3, 3, 3)))
+                        lab, nlab = _label26(binary)
                         hit = np.unique(lab[allv & (binary > 0)])
                         keep = np.zeros(nlab + 1, bool); keep[hit] = True; keep[0] = False
                         before = int(binary.sum()); binary = keep[lab].astype(np.uint8)

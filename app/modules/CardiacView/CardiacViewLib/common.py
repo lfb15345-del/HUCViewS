@@ -155,6 +155,9 @@ def _slabs(a, b, thick):
     return [(p, q) for p, q in zip(e, e[1:]) if q > p]
 
 
+from . import native as NC                                                             # 重い計算の C 版（読めない PC では NC.L が None = 下の Python の計算で）
+
+
 def _sepNear(f, R, cost):
     """f[i] = min(f[i + k] + cost[向き][|k|]), |k| <= R[向き] を、3 つの向きに順に。距離の 2 乗（下の桁にラベルを入れてもよい）を、近い所だけ計算する。scipy の距離の計算より 3〜8 倍速く、R の中の答えは同じ"""
     for ax in range(3):
@@ -174,6 +177,9 @@ def _withinMM(mask, r, sampling=1.0):
     pad = [int(math.ceil(float(r) / s)) + 1 for s in sp]; bb = _bbox3(m)
     if bb is None: return out
     z0, z1 = max(0, bb[0].start - pad[0]), min(m.shape[0], bb[0].stop + pad[0]); R = [int(float(r) / s + 1e-9) for s in sp]; same = sp[0] == sp[1] == sp[2]; near = sum(R) <= 45
+    if NC.L is not None and max(R) < 120:
+        m = np.ascontiguousarray(m); n3, r3, p3 = NC.i3(*m.shape), NC.i3(*R), NC.i3(*pad); s3 = np.ascontiguousarray(sp, np.float64); lim = min(15999, int((float(r) / sp[0]) ** 2 + 1e-9)) if same else float(np.float32(float(r) ** 2 * (1.0 + 1e-7)))
+        _parMap(lambda ab: NC.ck(NC.L.hv_within(NC.ptr(m, bool), NC.ptr(out, bool), n3, ab[0], ab[1], r3, p3, int(same), NC.ptr(s3), float(lim))), _slabs(z0, z1, max(4, pad[0]))); return out
     if same: cost = [np.arange(R[0] + 1, dtype=np.int16) ** 2] * 3; top, lim = np.int16(16000), np.int16(min(15999, int((float(r) / sp[0]) ** 2 + 1e-9)))      # 画素の数のまま（整数）で
     else: cost = [((np.arange(n + 1) * s) ** 2).astype(np.float32) for n, s in zip(R, sp)]; top, lim = np.float32(1e9), np.float32(float(r) ** 2 * (1.0 + 1e-7))
     def job(ab):
@@ -224,14 +230,40 @@ def _gauss(a, sigma):
     from scipy import ndimage
     a = np.asarray(a); sg = np.broadcast_to(np.asarray(sigma, float), (a.ndim,))
     if a.ndim != 3 or a.size < 200000: return ndimage.gaussian_filter(a, sigma)
-    src = a; out = None
+    src = a; out = None; C = NC.L is not None and a.dtype == np.float32
+    if C: src = np.ascontiguousarray(a); n3 = NC.i3(*a.shape)
     for ax in range(3):
         if not sg[ax] > 1e-15: continue
         dst = np.empty(a.shape, a.dtype); o = 1 if ax == 0 else 0                # この向きで切る（切った塊どうしは関係しない）
+        if C: w, r = NC.gaussHalf(sg[ax]); _parMap(lambda ab, src=src, dst=dst, ax=ax, w=w, r=r: NC.ck(NC.L.hv_gauss1(NC.ptr(src), NC.ptr(dst), n3, ax, NC.ptr(w), r, *ab)), _slabs(0, a.shape[o], 4)); src = out = dst; continue
         def job(ab, ax=ax, o=o, src=src, dst=dst):
             sl = [slice(None)] * 3; sl[o] = slice(*ab); sl = tuple(sl); ndimage.gaussian_filter1d(src[sl], float(sg[ax]), axis=ax, output=dst[sl])
         _parMap(job, _slabs(0, a.shape[o], 4)); src = out = dst
     return a.copy() if out is None else out
+
+
+def _label26(m):
+    """つながった塊（斜めも）に番号を付ける = ndimage.label(m, structure=np.ones((3, 3, 3)))。戻り値 (番号の配列, 塊の数)"""
+    if NC.L is not None and m.ndim == 3 and m.dtype in (bool, np.uint8) and m.size:
+        m = np.ascontiguousarray(m); o = np.empty(m.shape, np.int32); n = NC.L.hv_label(NC.ptr(m), NC.ptr(o), NC.i3(*m.shape)); NC.ck(min(n, 0)); return o, n
+    from scipy import ndimage
+    return ndimage.label(m, structure=np.ones((3, 3, 3)))
+
+
+def _countBy(l, n, m=None):
+    """番号 0〜n ごとの画素の数（m があれば、その中だけ）= np.bincount(l[m], minlength=n + 1)"""
+    if NC.L is not None and l.dtype == np.int32 and l.flags.c_contiguous and (m is None or (m.dtype == bool and m.flags.c_contiguous)):
+        W = _slabs(0, len(l), 4); O = np.zeros((len(W), n + 1), np.int64)
+        def job(i): a, b = W[i]; v = l[a:b]; NC.ck(NC.L.hv_count(NC.ptr(v), None if m is None else NC.ptr(m[a:b]), v.size, NC.ptr(O[i]), n + 1))
+        _parMap(job, range(len(W))); return O.sum(0)
+    return np.bincount(l.ravel() if m is None else l[m], minlength=n + 1)
+
+
+def _gaussF(a, sigma):
+    """_gauss の速い版（VR の計算用。差は 100 万分の 1 くらい。C が無ければ _gauss）"""
+    a = np.asarray(a); sg = np.broadcast_to(np.asarray(sigma, float), (a.ndim,))
+    if NC.L is None or a.ndim != 3 or a.dtype != np.float32 or max(sg) > 20 or a.size < 8: return _gauss(a, sigma)
+    return NC.gauss3(NC.cont(a), None, sg, _parMap, _slabs)
 
 
 CAP_NODES = ("CV 心筋断面", "CV 大動脈壁断面", "CV 大動脈血栓断面")      # 切り口の塗り（層ではない。切るたびに作り直す）

@@ -463,7 +463,8 @@ def _warmGPU(first=True):
 class HeartViewWidget(ScriptedLoadableModuleWidget):
     def setup(self):
         ScriptedLoadableModuleWidget.setup(self)
-        self.logic = HeartViewLogic()
+        import weakref
+        self.logic = HeartViewLogic(); slicer._hvLogic = weakref.ref(self.logic)     # cleanupTmpDicom が使う。HeartViewLogic の中で覚えない（画像の保存でも、その場かぎりの物が作られる）
         try:
             import CardiacView; css = CardiacView.CV_STYLE + CardiacView._iconCSS()
         except Exception: css = ""
@@ -916,8 +917,8 @@ def fixDicomSetting():
 def cleanupTmpDicom():
     """アプリを終わる時: 今回の取り込みの一時フォルダを閉じて消し、前の回の残りも片付ける。何度呼んでもよい"""
     try:
-        w = slicer.modules.heartview.widgetRepresentation().self()
-        w.logic._closeTmp()
+        g = getattr(slicer, "_hvLogic", None); g = g() if g is not None else None     # slicer.modules からたどらない: アプリが終わる時（aboutToQuit）には、もう空になっていて、一時フォルダが残った
+        if g is not None: g._closeTmp()
         r = purgeTmpDicom()
         if r[0] or r[2]: print(f"[HeartView] 一時的な DICOM の片付け: {r[0]} 個（{r[1]} MB）を消しました" + (f"／{r[2]} 個は使用中のため残しました" if r[2] else ""))
         return r
