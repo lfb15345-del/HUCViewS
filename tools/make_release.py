@@ -162,7 +162,7 @@ def build_mac_app():
 def publish(ver, notes):
     run(["git", "add", "-A"])
     st = run(["git", "status", "--porcelain"], check=False).stdout.strip()
-    if st: run(["git", "commit", "-m", f"HUCViewS {ver}"])
+    if st: run(["git", "commit", "-m", f"HUCViewS {ver}"] + (["-m", globals()["REL_TRAILER"]] if globals().get("REL_TRAILER") else []))
     run(["git", "push", "-u", "origin", "main"])
     assets = [os.path.join(DIST, f) for f in ("HUCViewS-app.zip", "latest.json", "install.ps1", "install_mac.sh", "HUCViewS_Windows.exe", "HUCViewS_Mac.zip") if os.path.exists(os.path.join(DIST, f))]
     run(["gh", "release", "create", f"v{ver}", "--repo", REPO, "--title", f"HUCViewS {ver}", "--notes", notes or f"HUCViewS {ver}", "--latest"] + assets)

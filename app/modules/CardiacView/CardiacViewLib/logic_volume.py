@@ -89,11 +89,10 @@ class VolumeMixin:
         if out and out.GetImageData(): return out
         out = self._resliceTo(vol, (spacing, spacing, spacing), name, cubic=True)
         try:                                                   # ノイズと 5mm 厚の段差をならしてから面を作る（ツルツルに）
-            from scipy import ndimage
             a = slicer.util.arrayFromVolume(out).astype(np.float32)
             sz = float(max(cur)); sxy = float(min(cur))
             sig = (max(0.6, 0.4 * sz) / spacing, max(0.6, sxy) / spacing, max(0.6, sxy) / spacing)   # (z, y, x) ボクセル単位
-            a = ndimage.gaussian_filter(a, sigma=sig)
+            a = _gauss(a, sig)
             slicer.util.updateVolumeFromArray(out, a.astype(np.int16))
             print(f"なめらか処理: σ = {sig[0]*spacing:.1f} mm（z）/ {sig[1]*spacing:.1f} mm（面内）")
         except Exception as e:
@@ -171,12 +170,76 @@ class VolumeMixin:
             nm = sg.GetSegment(sid).GetName().lower().replace("_", " ")
             if any(t.replace("_", " ") in nm for t in keywords): sel.InsertNextValue(sid)
         if sel.GetNumberOfValues() == 0: return None
-        return self._exportMask(segNode, sel, refVol, "cv_tmpLabel")
+        return self._cachedMask(segNode, sel, refVol, "cv_tmpLabel")
+
+    MASK_CACHE_MB = 400
+
+    def _cachedMask(self, segNode, sel, refVol, name):
+        """_exportMask の結果を、3D を作っている間だけ覚えておく（同じ区域・同じ格子の書き出しが何度もあった。版 28）。
+        中身のある範囲だけを持ち、毎回新しい配列で返す（呼んだ側が書き換えてもよい）。覚えるのは self._maskCache が辞書の間だけ（autoPipeline・buildLayers が作って、終わりに捨てる）"""
+        c = getattr(self, "_maskCache", None)
+        if c is None: return self._exportMask(segNode, sel, refVol, name)
+        M = vtk.vtkMatrix4x4(); refVol.GetIJKToRASMatrix(M); im = refVol.GetImageData()
+        geo = tuple(round(M.GetElement(i, j), 6) for i in range(3) for j in range(4)) + (tuple(im.GetDimensions()) if im is not None else ())
+        ids = tuple(sel.GetValue(i) for i in range(sel.GetNumberOfValues())); key = (segNode.GetID(), segNode.GetSegmentation().GetMTime(), ids, geo); h = c.get(key)
+        if h is None:
+            m = self._exportMask(segNode, sel, refVol, name); key = (key[0], segNode.GetSegmentation().GetMTime()) + key[2:]
+            bb = _bbox3(m) if m.any() else (slice(0, 0),) * 3; part = m[bb].copy()
+            if sum(v[2].nbytes for v in c.values()) + part.nbytes < self.MASK_CACHE_MB * 1e6: c[key] = (m.shape, bb, part)
+            return m
+        out = np.zeros(h[0], bool); out[h[1]] = h[2]; return out
+
+    @staticmethod
+    def _labelLayers(segNode, refVol):
+        """区域のラベルの画像を、refVol の格子で直接読む（いちばん近い画素。Slicer の書き出しと同じ答え）: [(配列 (z,y,x), {区域の ID: 番号})]。
+        書き出しは区域 1 組ごとにノードを作って全体を並べ直すので、VR の臓器 30 個で 2〜3 秒かかった → 元の配列から 1 回で読む。向きが違う・形が特別な時は None（前の方法で）"""
+        try:
+            if segNode.GetParentTransformNode() is not None or refVol.GetParentTransformNode() is not None: return None
+            from vtk.util.numpy_support import vtk_to_numpy
+            sg = segNode.GetSegmentation(); ids = vtk.vtkStringArray(); sg.GetSegmentIDs(ids); G = vtk.vtkMatrix4x4(); refVol.GetIJKToRASMatrix(G); n = refVol.GetImageData().GetDimensions(); L = {}
+            for k in range(ids.GetNumberOfValues()):
+                g = sg.GetSegment(ids.GetValue(k)); r = g.GetRepresentation("Binary labelmap")
+                if r is None: return None
+                L.setdefault(r, {})[ids.GetValue(k)] = int(g.GetLabelValue())
+            out = []
+            for r, v in L.items():
+                W = vtk.vtkMatrix4x4(); r.GetImageToWorldMatrix(W); W.Invert(); M = vtk.vtkMatrix4x4(); vtk.vtkMatrix4x4.Multiply4x4(W, G, M); e = r.GetExtent(); a = np.array([[M.GetElement(i, j) for j in range(4)] for i in range(3)])
+                if r.GetPointData() is None or r.GetPointData().GetScalars() is None or e[1] < e[0]: continue                    # 中身の無い画像
+                if max(abs(a[i, j]) * n[j] for i in range(3) for j in range(3) if i != j) > 1e-3: return None
+                s = vtk_to_numpy(r.GetPointData().GetScalars()).reshape(e[5] - e[4] + 1, e[3] - e[2] + 1, e[1] - e[0] + 1); q = []
+                for i in range(3): x = np.floor(a[i, i] * np.arange(n[i]) + a[i, 3] + 0.5).astype(np.int64) - e[2 * i]; ok = np.flatnonzero((x >= 0) & (x < s.shape[2 - i])); q.append((ok, x[ok]))
+                o = np.zeros((n[2], n[1], n[0]), s.dtype); (ix, sx), (iy, sy), (iz, sz) = q
+                if len(ix) and len(iy) and len(iz):
+                    y, x = slice(iy[0], iy[-1] + 1), slice(ix[0], ix[-1] + 1)
+                    def job(k, s=s, o=o, y=y, x=x, iz=iz, sz=sz, sy=sy, sx=sx): o[iz[k], y, x] = s[sz[k]][sy[:, None], sx[None, :]]
+                    _parMap(job, range(len(iz)))
+                out.append((o, v))
+            return out
+        except Exception as e: print("ラベルの直接読み → 前の方法で:", e); return None
+
+    @staticmethod
+    def _labelLUT(layer, ids):
+        """選んだ区域（ids）のマスク。無ければ None"""
+        a, v = layer; w = [v[i] for i in ids if i in v]
+        if not w or a.size == 0: return None
+        t = np.zeros(max(int(a.max()), max(w)) + 1, bool); t[w] = True; return t[a]
 
     @staticmethod
     def _exportMask(segNode, sel, refVol, name):
         """選んだ区域（sel）を refVol の格子のマスク（bool の配列）にする。
         書き出しは色表ノードを 1 つ作り、ラベルの画像を消しても色表はシーンに残っていた（1 回の 3D 作りで約 30 個。症例に保存されていた）→ ここで消す"""
+        L = VolumeMixin._labelLayers(segNode, refVol)
+        if L is not None:
+            n = refVol.GetImageData().GetDimensions(); o = np.zeros((n[2], n[1], n[0]), bool); ids = [sel.GetValue(i) for i in range(sel.GetNumberOfValues())]
+            for a in L:
+                m = VolumeMixin._labelLUT(a, ids)
+                if m is not None: o |= m
+            return o
+        return VolumeMixin._exportMaskSlow(segNode, sel, refVol, name)
+
+    @staticmethod
+    def _exportMaskSlow(segNode, sel, refVol, name):
+        """Slicer の書き出しで（向きの違うラベルなど）"""
         before = {n.GetID() for n in slicer.util.getNodesByClass("vtkMRMLColorTableNode")}
         lab = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLLabelMapVolumeNode", name)
         try:
@@ -214,7 +277,7 @@ class VolumeMixin:
             sid = ids.GetValue(k)
             if any(t in sg.GetSegment(sid).GetName().lower() for t in BONE_KEYWORDS): sel.InsertNextValue(sid)
         if sel.GetNumberOfValues() == 0: return None
-        return self._exportMask(segNode, sel, refVol, "cv_boneLabel")
+        return self._cachedMask(segNode, sel, refVol, "cv_boneLabel")
 
     def _bodyMask(self, arr):
         """体の外（寝台・マット・ノイズ）を落とすマスク: -500HU 以上の最大連結成分をスライスごとに穴埋め"""
@@ -225,9 +288,9 @@ class VolumeMixin:
         m = arr > -500
         lab, n = ndimage.label(m)
         if n == 0: return None
-        sizes = ndimage.sum(m, lab, range(1, n + 1))
+        sizes = np.bincount(lab.ravel(), minlength=n + 1)[1:]                  # = ndimage.sum(m, lab, …)
         body = lab == (int(np.argmax(sizes)) + 1)
-        for z in range(body.shape[0]):
-            body[z] = ndimage.binary_fill_holes(body[z])
+        def fill(z): body[z] = ndimage.binary_fill_holes(body[z])              # スライスごとに別の計算 → 同時に（版 28。結果は同じ）
+        _parMap(fill, range(body.shape[0]))
         body = ndimage.binary_dilation(body, iterations=1)
         return body

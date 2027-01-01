@@ -33,6 +33,10 @@ VESSEL_GROUPS = [
 VESSEL_OTHER = ("血管:肺動脈ほか", (0.40, 0.52, 0.78))
 LEGEND_WALL = [("外膜", (0.84, 0.72, 0.64)), ("左心系の内膜", (0.94, 0.76, 0.72)), ("右心系の内膜", (0.74, 0.80, 0.94)),
                ("補った壁（CT値の裏付けなし）", (0.60, 0.61, 0.64)), ("心筋（AIラベル）", (0.64, 0.17, 0.15))]
+THROMBUS_COLOR = (0.58, 0.40, 0.24)      # 大動脈の血栓・瘤の中（造影されない所）: 茶
+THROMBUS_CUT_COLOR = (0.66, 0.46, 0.27)
+STENT_IN_COLOR = (0.34, 0.47, 0.62)      # 大動脈の内側で、金属から 7 mm 以内（ステントの範囲）: くすんだ青（銀のステントが見分けやすい）
+FLAP_COLOR = (0.98, 0.84, 0.50)          # 内腔を仕切る膜（剥離のフラップなど）: 淡い山吹
 IMPLANT_COLOR = (0.80, 0.83, 0.90)  # 人工物（金属: 人工弁のリング・ステント・クリップなど）: 銀
 CALC_COLOR = (1.00, 0.92, 0.55)     # 石灰化: 明るい黄白
 WIRE_COLOR = (0.96, 0.56, 0.20)     # 胸骨ワイヤー（金属）: 銅色（骨の白と見分ける）
@@ -120,6 +124,118 @@ def _bbox3(mask, pad=0):
         if len(nz) == 0: return None
         sl.append(slice(max(int(nz[0]) - pad, 0), min(int(nz[-1]) + 1 + pad, mask.shape[ax])))
     return tuple(sl)
+
+
+# ---- 同時に計算する小道具（版 28）。どれも、元の scipy.ndimage の 1 行と 1 ビットも同じ結果（試験 test_r28.py）
+#   決まり（版 11〜18 と同じ）: プールはメインのスレッドから作る・ワーカーでは scipy.ndimage と要素ごとの計算だけ（行列の計算 = BLAS はしない）
+def _cvThreads():
+    """同時に走らせる数（CPU の数。16 まで）。裏で先に作る計算（logic_vrbake._vrAhead）の中では 1（画面の動きのじゃまをしない）"""
+    import threading
+    return 1 if threading.current_thread().name == "cvBack" else max(1, min(16, os.cpu_count() or 1))
+
+
+def _parMap(job, items):
+    """items を同時に処理する（1 つだけ・CPU が 1 つの時はそのまま）。終わるまで待つ。中の例外はそのまま出る"""
+    items = list(items); n = min(_cvThreads(), len(items))
+    if n < 2:
+        import threading
+        t = threading.current_thread(); r = []
+        for i in items:
+            while getattr(t, "hold", False) and not t.stop: time.sleep(0.03)              # 画面を動かしている間は休む
+            if getattr(t, "stop", False): raise RuntimeError("裏の計算をやめました")
+            r.append(job(i))
+        return r
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(n) as ex: return list(ex.map(job, items))
+
+
+def _slabs(a, b, thick):
+    """[a, b) を、厚さ thick 以上の塊に分ける（CPU の数の 2 倍まで）"""
+    n = max(1, min(2 * _cvThreads(), (b - a) // max(1, int(thick)))); e = [a + (b - a) * i // n for i in range(n + 1)]
+    return [(p, q) for p, q in zip(e, e[1:]) if q > p]
+
+
+def _sepNear(f, R, cost):
+    """f[i] = min(f[i + k] + cost[向き][|k|]), |k| <= R[向き] を、3 つの向きに順に。距離の 2 乗（下の桁にラベルを入れてもよい）を、近い所だけ計算する。scipy の距離の計算より 3〜8 倍速く、R の中の答えは同じ"""
+    for ax in range(3):
+        o = f.copy(); t = np.empty_like(f); F, O, T = (np.moveaxis(q, ax, 0) for q in (f, o, t))
+        for k in range(1, min(R[ax], f.shape[ax] - 1) + 1):
+            c = cost[ax][k]; np.add(F[:-k], c, out=T[k:]); np.minimum(O[k:], T[k:], out=O[k:]); np.add(F[k:], c, out=T[:-k]); np.minimum(O[:-k], T[:-k], out=O[:-k])
+        f = o
+    return f
+
+
+def _withinMM(mask, r, sampling=1.0):
+    """mask から r mm 以内の所 = ndimage.distance_transform_edt(~mask, sampling=sampling) <= r。
+    前は CT 全体の距離を 1 つの CPU で計算してから「r 以内」だけを使っていた（3D を作る時間の 4 割）。r より遠い所の本当の距離は要らないので、
+    マスクの範囲 + r の中だけを、体軸の向きの塊（上下に r ずつ重ねる）に分けて同時に計算する。r 以内の値は全体で計算した時と同じ"""
+    from scipy import ndimage
+    m = np.asarray(mask) != 0; sp = np.broadcast_to(np.asarray(sampling, float), (3,)); out = np.zeros(m.shape, bool)
+    pad = [int(math.ceil(float(r) / s)) + 1 for s in sp]; bb = _bbox3(m)
+    if bb is None: return out
+    z0, z1 = max(0, bb[0].start - pad[0]), min(m.shape[0], bb[0].stop + pad[0]); R = [int(float(r) / s + 1e-9) for s in sp]; same = sp[0] == sp[1] == sp[2]; near = sum(R) <= 45
+    if same: cost = [np.arange(R[0] + 1, dtype=np.int16) ** 2] * 3; top, lim = np.int16(16000), np.int16(min(15999, int((float(r) / sp[0]) ** 2 + 1e-9)))      # 画素の数のまま（整数）で
+    else: cost = [((np.arange(n + 1) * s) ** 2).astype(np.float32) for n, s in zip(R, sp)]; top, lim = np.float32(1e9), np.float32(float(r) ** 2 * (1.0 + 1e-7))
+    def job(ab):
+        a, b = ab; c, d = max(0, a - pad[0]), min(m.shape[0], b + pad[0]); q = _bbox3(m[c:d])
+        if q is None: return
+        ys, xs = (slice(max(0, q[i].start - pad[i]), min(m.shape[i], q[i].stop + pad[i])) for i in (1, 2))
+        if near: out[a:b, ys, xs] = _sepNear(np.where(m[c:d, ys, xs], top.dtype.type(0), top), R, cost)[a - c:b - c] <= lim
+        else: out[a:b, ys, xs] = (ndimage.distance_transform_edt(~m[c:d, ys, xs], sampling=sp) <= r)[a - c:b - c]
+    _parMap(job, _slabs(z0, z1, 2 * pad[0]))
+    return out
+
+
+def _nearestLabel(lab, r):
+    """ラベルの外側 r 画素以内の所に、一番近いラベルの番号を入れた配列（ラベルの中と、r より遠い所は 0）。
+    = dist, ind = distance_transform_edt(lab == 0, return_indices=True) の lab[ind] を、0 < dist <= r の所だけ残したもの"""
+    from scipy import ndimage
+    out = np.zeros(lab.shape, lab.dtype); pad = int(math.ceil(float(r))) + 1; bb = _bbox3(lab)
+    if bb is None: return out
+    z0, z1 = max(0, bb[0].start - pad), min(lab.shape[0], bb[0].stop + pad)
+    def job(ab):
+        a, b = ab; c, d = max(0, a - pad), min(lab.shape[0], b + pad); q = _bbox3(lab[c:d])
+        if q is None: return
+        ys, xs = (slice(max(0, q[i].start - pad), min(lab.shape[i], q[i].stop + pad)) for i in (1, 2)); sub = lab[c:d, ys, xs]
+        dist, ind = ndimage.distance_transform_edt(sub == 0, return_indices=True)
+        near = sub[tuple(ind)]; near[(dist > r) | (sub != 0)] = 0
+        out[a:b, ys, xs] = near[a - c:b - c]
+    _parMap(job, _slabs(z0, z1, 2 * pad))
+    return out
+
+
+def _emptyLabels(nodes=None):
+    """もう使わない AI のラベル（セグメンテーション）の中身を、捨てる直前に空にする → 空にした枚数。
+    Slicer は、1 枚のラベルに入った臓器を消すたびに、残りのラベル全体を写す（臓器 115 個・1.1 億画素の症例で、シーンを片づけるだけで 2.6 秒）。空なら写す物が無い（0.1 秒）"""
+    seen = []
+    try:
+        for n in (slicer.util.getNodesByClass("vtkMRMLSegmentationNode") if nodes is None else nodes):
+            g = n.GetSegmentation() if n is not None else None
+            for i in range(g.GetNumberOfSegments() if g is not None else 0):
+                q = g.GetNthSegment(i).GetRepresentation("Binary labelmap")
+                if q is not None and not any(q is o for o in seen): seen.append(q)
+        for q in seen: q.Initialize()
+    except Exception as e: print("ラベルの片づけ:", e)
+    return len(seen)
+
+
+def _gauss(a, sigma):
+    """ndimage.gaussian_filter(a, sigma) と同じ（a は float32）。向きごとの 1 次元のぼかしを、別の向きで切った塊ごとに同時に"""
+    from scipy import ndimage
+    a = np.asarray(a); sg = np.broadcast_to(np.asarray(sigma, float), (a.ndim,))
+    if a.ndim != 3 or a.size < 200000: return ndimage.gaussian_filter(a, sigma)
+    src = a; out = None
+    for ax in range(3):
+        if not sg[ax] > 1e-15: continue
+        dst = np.empty(a.shape, a.dtype); o = 1 if ax == 0 else 0                # この向きで切る（切った塊どうしは関係しない）
+        def job(ab, ax=ax, o=o, src=src, dst=dst):
+            sl = [slice(None)] * 3; sl[o] = slice(*ab); sl = tuple(sl); ndimage.gaussian_filter1d(src[sl], float(sg[ax]), axis=ax, output=dst[sl])
+        _parMap(job, _slabs(0, a.shape[o], 4)); src = out = dst
+    return a.copy() if out is None else out
+
+
+CAP_NODES = ("CV 心筋断面", "CV 大動脈壁断面", "CV 大動脈血栓断面")      # 切り口の塗り（層ではない。切るたびに作り直す）
+LEGEND_AORTA = [("内膜", "endo"), ("ステント・人工弁の内側（金属から 7 mm）", STENT_IN_COLOR), ("内腔を仕切る膜", FLAP_COLOR), ("血栓・瘤の中（造影されない所）", THROMBUS_CUT_COLOR)]
 CUT_MODES = [("切らない", None), ("画面の正面から", "VIEW"), ("前後（冠状断）", 1), ("左右（矢状断）", 0), ("上下（横断）", 2)]
 
 
@@ -241,7 +357,10 @@ HELP_TEXT = ("3D 画面の操作\n"
              "・中ボタンドラッグ: 移動\n"
              "・ホイール: 切る位置（1 mm、Shift で 5 mm）。切っていない時は拡大縮小\n"
              "・Ctrl+ホイール: 拡大縮小\n"
-             "・左右ボタン同時ドラッグ: VR のウィンドウ\n"
+             "・左右ボタン同時ドラッグ: VR の濃さ（画面の右上の「ウィンドウを戻す」で元に戻る）\n"
+             "VR（はじめの表示。「表示」タブ）\n"
+             "・心内: 血液を透明にして中の壁・弁・血栓 ／ 造影: 血液の形 ／ 外観: 外側\n"
+             "・臓器のチェックで出し入れ、「だけ」でその臓器だけ\n"
              "4画面\n"
              "・Shift+マウス移動: 3 断面の十字が追従\n"
              "・断面の左ドラッグ: ウィンドウ\n"
@@ -270,7 +389,13 @@ HELP_HTML = ("<div style='font-size:12px; line-height:150%'>"
              "左ドラッグ：回転　／　中ドラッグ：移動<br>"
              "右ドラッグ：上のバーで選んだ機能（拡大・ウィンドウ・移動・切る位置）<br>"
              "ホイール：切る位置（1 mm、Shift で 5 mm）。切っていない時は拡大縮小<br>"
-             "Ctrl＋ホイール：拡大縮小　／　左右ボタン同時ドラッグ：VR のウィンドウ<br><br>"
+             "Ctrl＋ホイール：カーソルの所へ拡大縮小　／　左右ボタン同時ドラッグ：VR の濃さ<br>"
+             "濃さを変えた後：画面の右上の「ウィンドウを戻す」で元に戻る<br>"
+             "ダブルクリック：そこへ寄る（何も無い所なら全体に戻す）<br>"
+             "F11：没入（全画面。Esc で戻る）　／　「中に入る」：血管の中を進む<br><br>"
+             "<b style='color:#4cc8f0'>VR（はじめの表示。「表示」タブ）</b><br>"
+             "心内：血液を透明にして、中の壁・弁・血栓　／　造影：血液の形　／　外観：外側<br>"
+             "臓器のチェックで出し入れ　／　「だけ」：その臓器だけ（もう一度押すと全部）<br><br>"
              "<b style='color:#4cc8f0'>断面</b><br>"
              "ホイール：スライス送り　／　左ドラッグ：ウィンドウ<br>"
              "Shift＋マウス：3 断面の十字が追従　／　ダブルクリック：1 画面に拡大<br>"
@@ -297,6 +422,7 @@ def _toolIcons():
         "two": "<rect x='4' y='4' width='16' height='16' rx='2.5'/><path d='M12 4v16'/>",
         "four": "<rect x='4' y='4' width='16' height='16' rx='2.5'/><path d='M12 4v16M4 12h16'/>",
         "fit": "<path d='M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5'/><rect x='8.5' y='8.5' width='7' height='7' rx='1.5'/>",
+        "immerse": "<path d='M4 8V4h4M16 4h4v4M20 16v4h-4M8 20H4v-4'/><circle cx='12' cy='12' r='3.6'/>",
         "wl": "<path d='M4 7h9M17 7h3M4 17h3M11 17h9'/><circle cx='15' cy='7' r='2.2'/><circle cx='9' cy='17' r='2.2'/>",
         "reset": "<path d='M4.5 12a7.5 7.5 0 1 0 2.3-5.4'/><path d='M4.5 4v4.5H9'/>",
         "camera": "<rect x='3' y='7' width='18' height='13' rx='2.5'/><path d='M8.5 7l1.8-3h3.4l1.8 3'/><circle cx='12' cy='13.5' r='3.5'/>",
@@ -317,6 +443,9 @@ def _toolIcons():
 class _Hud:
     """画面の上の小さな表示（日本語・半透明の帯）。VTK の文字ではなく Qt のラベルで描く"""
     BOX = "QLabel{background:rgba(14,16,20,178); color:#e6e8ec; border-radius:6px; padding:3px 8px; font-size:12px;}"
+    RST = "ウィンドウを戻す"                                                # 押せる表示（ウィンドウを変えてある間だけ、その画面の右上に出す）
+    BTN = ("QPushButton{background:rgba(14,16,20,205); color:#ffd98a; border:1px solid rgba(255,205,110,140); border-radius:8px; padding:4px 10px; font-size:12px;}"
+           "QPushButton:hover{background:rgba(74,58,22,235); color:#ffffff;}")
     EDGE = "QLabel{background:transparent; color:rgba(245,205,95,230); font-size:13px; font-weight:bold; padding:0;}"
 
     def __init__(self):
@@ -341,7 +470,10 @@ class _Hud:
                 try: lab.hide(); lab.setParent(None); lab.deleteLater()
                 except Exception: pass
                 lab = None
-            if lab is None:
+            if lab is None and pos == "rst":
+                lab = qt.QPushButton(v); lab.setStyleSheet(self.BTN); lab.setFocusPolicy(qt.Qt.NoFocus); lab.setCursor(qt.QCursor(qt.Qt.PointingHandCursor)); self.items[(key, pos)] = lab
+                lab.setToolTip("この画面のウィンドウ（濃さ・コントラスト）を、最初の値に戻す"); lab.connect("clicked()", lambda key=key: _cvReset(key))
+            elif lab is None:
                 lab = qt.QLabel(v); lab.setAttribute(qt.Qt.WA_TransparentForMouseEvents, True); lab.setTextFormat(qt.Qt.RichText)
                 lab.setStyleSheet(self.EDGE if len(pos) == 1 else self.BOX); self.items[(key, pos)] = lab
             if lab.text != html: lab.setText(html); lab.adjustSize()
@@ -354,7 +486,13 @@ class _Hud:
     def _place(self, pos, lab, key=None):
         p = lab.parentWidget(); W, H = p.width, p.height; w, h = lab.width, lab.height; m = 8
         x, y = {"tl": (m, m), "tr": (W - w - m, m), "bl": (m, H - h - m), "br": (W - w - m, H - h - m),
-                "L": (7, (H - h) // 2), "R": (W - w - 7, (H - h) // 2), "T": ((W - w) // 2, 6), "B": ((W - w) // 2, H - h - 30)}[pos]
+                "L": (7, (H - h) // 2), "R": (W - w - 7, (H - h) // 2), "T": ((W - w) // 2, 6), "B": ((W - w) // 2, H - h - 30), "rst": (W - w - m, m)}[pos]
+        if pos == "rst":                                                      # 右上のウィンドウの値の下。せまい断面では、左上の帯の下
+            tr, tl = self.items.get((key, "tr")), self.items.get((key, "tl"))
+            try:
+                if tr is not None and tr.visible: y = tr.y + tr.height + 5
+                elif tl is not None and tl.visible and tl.x + tl.width + 6 > x: y = tl.y + tl.height + 5
+            except Exception: pass
         if pos == "T":                                                        # 左上の帯と重なる時は、その下へ
             tl = self.items.get((key, "tl"))
             try:
@@ -383,6 +521,12 @@ def _hud():
         h = None
     if h is None: h = slicer._cvHud = _Hud()
     return h
+
+
+def _cvReset(view):
+    """画面の上の「ウィンドウを戻す」が押された"""
+    try: slicer.modules.cardiacview.widgetRepresentation().self()._wlReset(view)
+    except Exception: import traceback; traceback.print_exc()
 
 
 def _cvCur():

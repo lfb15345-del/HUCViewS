@@ -13,7 +13,7 @@ class SurfaceMixin:
             return binary
         lab, n = ndimage.label(binary)
         if n == 0: return binary
-        sizes = ndimage.sum(binary, lab, range(1, n + 1))
+        sizes = np.bincount(lab.ravel(), weights=None if binary.dtype == bool or int(binary.max()) <= 1 else binary.ravel(), minlength=n + 1)[1:]   # = ndimage.sum(binary, lab, …)（0/1 のマスクなので数えるだけ）
         objs = ndimage.find_objects(lab)
         dims = np.array(binary.shape, float)
         keep = np.zeros(n + 1, bool)
@@ -110,7 +110,7 @@ class SurfaceMixin:
         M = vtk.vtkMatrix4x4(); vol.GetRASToIJKMatrix(M); A = np.array([[M.GetElement(r, c) for c in range(4)] for r in range(4)])
         bb = _bbox3(binary, 8)                                 # ぼかし（半径 3）はマスクの範囲 + 8 の中だけで（外は 0。結果は同じ）
         off = np.zeros(3) if bb is None else np.array([b.start for b in bb], float)
-        sm = ndimage.gaussian_filter((binary if bb is None else binary[bb]).astype(np.float32), 0.8)
+        sm = _gauss((binary if bb is None else binary[bb]).astype(np.float32), 0.8)
         def samp(Q):
             H = (np.c_[Q, np.ones(len(Q))] @ A.T)[:, :3]      # i, j, k
             return ndimage.map_coordinates(sm, [H[:, 2] - off[0], H[:, 1] - off[1], H[:, 0] - off[2]], order=1, mode="constant", cval=0.0)
@@ -149,6 +149,7 @@ class SurfaceMixin:
 
     def _namesFor(self, name):
         if name == "人工物・石灰化": return ["人工物", "石灰化", "胸骨ワイヤー"]
+        if name == "大動脈の壁・血栓": return ["大動脈壁", "大動脈血栓"]
         if name == "血液・血管":
             return [k for k in self.layerModels if k == name or k.startswith("血管")]
         return [name]

@@ -51,7 +51,7 @@ class ViewUIMixin:
     def _end4D(self):
         if self.play4DButton.checked: self.play4DButton.checked = False
         self.logic.show4D(False); self._label4D()
-        self._status("4D を終了しました（" + ("色分け VR" if getattr(self.logic, "vrOn", False) else "面") + " の表示に戻りました）")
+        self._status("4D を終了しました（" + ("VR" if getattr(self.logic, "vrOn", False) else "AI の面") + " の表示に戻りました）")
 
     def _applyCut(self):
         axis = CUT_MODES[self.cutCombo.currentIndex][1]
@@ -84,19 +84,87 @@ class ViewUIMixin:
         self._updateStepLabels()
         qt.QSettings().setValue("CardiacView/stepMM", float(v))   # 次回も同じ刻みで
 
-    def _onVR(self, mode):
-        btn, other = (self.vrTissueButton, self.vrBloodButton) if mode == "tissue" else (self.vrBloodButton, self.vrTissueButton)
-        on = btn.checked
-        if getattr(self.logic, "on4D", False): self._end4D()                 # 前は「VR を出す」時だけ 4D を終えていた → 4D の途中で VR を消すと、動く VR の上に面が重なり、4D を終えると消したはずの VR が戻った
-        other.blockSignals(True); other.checked = False; other.blockSignals(False)
-        qt.QApplication.setOverrideCursor(qt.Qt.WaitCursor)
+    # ---------------------------------------------------------------- VR が主役（版 28）
+    VR_SCENES = {"heart": ("tissue", "all", "heart"), "aorta": ("tissue", ("ao", "br", "metal", "calc"), "all"), "vessels": ("blood", "all", "all"), "body": ("blood", "all+bone", "all")}   # 見たいもの → (見え方, 出す臓器, 画面に収める範囲)
+    VR_FIRST_KEY = "HUCViewS/firstView"
+
+    def _isVRFirst(self):
+        """見たいもの・症例を開いた時に VR を出すか（既定）。False なら前の版と同じ AI の面"""
+        v = getattr(self, "vrFirst", None)
+        if v is None:
+            try: v = str(qt.QSettings().value(self.VR_FIRST_KEY) or "vr") != "surface"
+            except Exception: v = True
+            self.vrFirst = v
+        return v
+
+    def _onSurfFirst(self, on):
+        self.vrFirst = not on
+        try: qt.QSettings().setValue(self.VR_FIRST_KEY, "surface" if on else "vr")
+        except Exception: pass
+        self._status("見たいもの・開いた時の表示: " + ("AI の面" if on else "VR"))
+
+    def _vrPreset(self, scene):
+        """場面に合わせて、VR の見え方・出す臓器・画面に収める範囲を決める（まだ描かない）"""
+        L = self.logic; mode, org, fit = self.VR_SCENES[scene]; old = L._vrVisible(); m0 = getattr(L, "vrMode", None); f0 = getattr(L, "vrFit", None)
+        L.vrVis = {k: (k != "bone" or org == "all+bone") if isinstance(org, str) else k in org for k in old}; L.vrFit = fit; L.vrMode = mode
+        if mode != m0: L.vrWin = None
+        if mode != m0 or L.vrVis != old or fit != f0: L.vrDisplay = None                     # 次に出す時に、今の VR がそのまま使えるか（_reuseVR）を確かめて、違えば作り直す
+        return mode
+
+    def _syncVR(self):
+        """VR のボタン・臓器のチェック・注意書き・切る位置のスライダーを、今の状態に合わせる"""
+        L = self.logic; on = bool(getattr(L, "vrOn", False)); mode = getattr(L, "vrMode", None)
+        for k, b in self.vrButtons.items(): b.blockSignals(True); b.setChecked(on and k == mode); b.blockSignals(False)
+        col = L.vrColor(); self.vrColorButtons[col].setChecked(True); org = L.vrOrgans() if getattr(L, "_vrSrc", None) is not None else []; key = (tuple(o[0] for o in org), col)
+        if key != self._organShown:                                            # この症例にある臓器だけを、2 列に並べる
+            for k, cb in self.organChecks.items(): self._organGrid.removeWidget(cb); self._organGrid.removeWidget(self.organOnly[k]); cb.hide(); self.organOnly[k].hide()
+            for i, (k, _, cc) in enumerate(org):
+                cb, b = self.organChecks[k], self.organOnly[k]; self._organGrid.addWidget(cb, i // 2, i % 2 * 2); self._organGrid.addWidget(b, i // 2, i % 2 * 2 + 1); cb.show(); b.show()
+                px = qt.QPixmap(12, 12); px.fill(qt.QColor.fromRgbF(*[float(x) for x in cc])); cb.setIcon(qt.QIcon(px) if col == "organ" or k in ("bone", "metal", "calc") else qt.QIcon())
+            self._organShown = key
+        vis = L._vrVisible()
+        for k, cb in self.organChecks.items(): cb.blockSignals(True); cb.setChecked(bool(vis.get(k, True))); cb.blockSignals(False)
+        notes = L.vrNotes() if on else []; self.vrNoteLabel.setText("⚠ " + "。".join(notes) + "。" if notes else ""); self.vrNoteLabel.setVisible(bool(notes))
+        try: L._setUL("3_vr", "".join(f"<span style='color:#d9a860'>{'⚠ ' if i == 0 else '　 '}{t}</span>" + ("<br>" if i < len(notes) - 1 else "") for i, t in enumerate(notes)))
+        except Exception as e: print("VR notes:", e)
+        if L.cutAxis is not None: self.cutSlider.blockSignals(True); self.cutSlider.value = float(getattr(L, "cutFrac", 0.5)) * 100; self.cutSlider.blockSignals(False)
+
+    def _vrDo(self, f, done=None):
+        """VR の作り直しを、待ちのカーソルを出して行う。失敗したら理由を画面に出す。戻り値: できたか"""
+        qt.QApplication.setOverrideCursor(qt.Qt.WaitCursor); ok = False
         try:
-            self.logic.showVR(on, mode if on else None)
-            self._status("VR 表示中: 左右ボタン同時ドラッグでウィンドウ調整（横=幅、縦=中心）。ホイールで切る位置。" if on else "面の表示に戻しました")
+            f(); ok = True
+            if done: self._status(done)
         except Exception as e:
-            import traceback; traceback.print_exc(); btn.checked = False; self._status(f"VR エラー: {e}")
+            import traceback; traceback.print_exc(); self._status(f"VR エラー: {e}")
         finally:
             qt.QApplication.restoreOverrideCursor()
+            try: self._syncVR()
+            except Exception as e: print("VR sync:", e)
+        return ok
+
+    VR_MSG = {"blood": "VR 造影（血液の形）", "tissue": "VR 心内（血液を透明に: 弁・乳頭筋・壁・血栓・ステント）", "outer": "VR 外観（外側の形）"}
+
+    def _onVR(self, mode):
+        L = self.logic; on = self.vrButtons[mode].checked or self._isVRFirst()   # VR が主役の時は、押されているボタンをもう一度押しても VR のまま（面は「設定」の「AI の面」から）
+        if getattr(L, "on4D", False): self._end4D()                         # 前は「VR を出す」時だけ 4D を終えていた → 4D の途中で VR を消すと、動く VR の上に面が重なり、4D を終えると消したはずの VR が戻った
+        ok = self._vrDo(lambda: L.showVR(on, mode if on else None), self.VR_MSG[mode] + "。左右ボタン同時ドラッグで濃さ（横=幅、縦=中心）、ホイールで切る位置。" if on else "面の表示に戻しました")
+        if not ok and getattr(L, "vrDisplay", None) is None and getattr(L, "vrOn", False): L.vrOn = False; L._applyLayerVis(); self._syncVR()                    # 作れなかった: 何も無い画面にしない
+
+    def _onVRColor(self, c):
+        if c != self.logic.vrColor(): self._vrDo(lambda: self.logic.setVRColor(c, self._status), "VR の色: " + ("臓器ごと" if c == "organ" else "自然な色"))
+
+    def _applyOrgans(self):
+        """臓器のチェックのとおりに VR を作り直す"""
+        L = self.logic; want = {k: bool(cb.checked) for k, cb in self.organChecks.items()}
+        if want == L._vrVisible(): return
+        if not getattr(L, "vrOn", False) and getattr(L, "_vrSrc", None) is None: L.vrVis = want; return
+        self._vrDo(lambda: L.setVRVisible(want, status=self._status), "VR に出す臓器を変えました")
+
+    def _onOrganOnly(self, k):
+        """この臓器だけ（もう一度押すと全部）"""
+        L = self.logic; self.organTimer.stop(); v = L._vrVisible(); only = k != "all" and not ([x for x, on in v.items() if on and x in self.organChecks] == [k])
+        name = next((n for kk, n, *_ in L.VR_ORGANS + L.VR_EXTRA if kk == k), ""); self._vrDo(lambda: L.setVRVisible(only=(k,) if only else "all", status=self._status), f"{name}だけを出しています（「全部出す」で戻る）" if only else "全部の臓器を出しています")
 
     def _onSynthToggled(self, on):
         self.logic.showSynth = bool(on)
@@ -134,7 +202,7 @@ class ViewUIMixin:
             cb.blockSignals(True); cb.checked = on; cb.blockSignals(False)
             self.logic.setLayerVisible(name, on)
 
-    SCENES = {"aorta": ("血管:大動脈系", "人工物", "石灰化", "胸骨ワイヤー", "パッチ"),
+    SCENES = {"aorta": ("大動脈壁", "大動脈血栓", "人工物", "石灰化", "パッチ"),
               "vessels": ("血管:", "人工物", "石灰化", "胸骨ワイヤー", "パッチ"),
               "body": ("血管:", "骨", "人工物", "石灰化", "胸骨ワイヤー", "パッチ")}
 
@@ -145,13 +213,14 @@ class ViewUIMixin:
         if remember: qt.QSettings().setValue("CardiacView/scene", key)
         if getattr(L, "on4D", False): self._end4D()
         if not L.layerModels: return
+        if self._isVRFirst() and self._vrScene(key): return
         if getattr(L, "vrOn", False): L.showVR(False)
         for d in slicer.util.getNodesByClass("vtkMRMLVolumeRenderingDisplayNode"): d.SetVisibility(False)   # 残っている VR も必ず消す
-        for b in (self.vrTissueButton, self.vrBloodButton): b.blockSignals(True); b.setChecked(False); b.blockSignals(False)
+        self._syncVR()
         try: L._vrLabel()
         except Exception: pass
         if key == "heart":
-            self.onFourChamber() if L._findChambers() is not None else self.onVSD()
+            self._fourChamberSurf() if L._findChambers() is not None else self.onVSD()
             try: L.updateInset()
             except Exception: pass
             return
@@ -161,6 +230,14 @@ class ViewUIMixin:
         self.cutCombo.blockSignals(True); self.cutCombo.currentIndex = 0; self.cutCombo.blockSignals(False)
         L.setCut(None, getattr(L, "cutFrac", 0.5))                      # 切らずに全体
         want = self.SCENES[key]
+        if key == "aorta" and "大動脈壁" not in L.layerModels:               # 前の版で作った症例: ここで 1 回だけ作る（数秒）
+            ok = False
+            try:
+                qt.QApplication.setOverrideCursor(qt.Qt.WaitCursor); self._status("大動脈の壁・血栓を作っています…"); slicer.app.processEvents(); ok = L.buildAorta(self._status)
+            except Exception as e:
+                import traceback; traceback.print_exc(); print("aorta:", e)
+            finally: qt.QApplication.restoreOverrideCursor()
+            if not ok: want = ("血管:大動脈系", "人工物", "石灰化", "胸骨ワイヤー", "パッチ")   # 作れない時は、前と同じ血液の面で
         shown = []
         for k in list(L.layerModels.keys()):
             on = any(k == w or (w.endswith(":") and k.startswith(w)) for w in want)
@@ -168,15 +245,63 @@ class ViewUIMixin:
             if on: shown.append(k)
         if key == "aorta" and "血管:大動脈系" not in L.layerModels:
             self._status("大動脈のモデルがありません（AI ラベルに大動脈がない撮影範囲です）")
-        groups = {"血液・血管": any(k.startswith("血管") for k in shown), "骨": "骨" in shown, "人工物・石灰化": any(k in shown for k in ("人工物", "石灰化", "胸骨ワイヤー")), "パッチ": "パッチ" in shown}
+        groups = {"血液・血管": any(k.startswith("血管") for k in shown), "骨": "骨" in shown, "人工物・石灰化": any(k in shown for k in ("人工物", "石灰化", "胸骨ワイヤー")), "パッチ": "パッチ" in shown, "大動脈の壁・血栓": "大動脈壁" in shown}
         for name, cb in self.layerChecks.items():
             cb.blockSignals(True); cb.checked = bool(groups.get(name, False)); cb.blockSignals(False)
         L.setView("A", self.fovSlider.value)
+        frac = None
+        if key == "aorta" and "大動脈壁" in shown:                             # 長軸の面で切って、中（内膜・ステント・血栓・膜）を見せる
+            try: frac = L.aortaCut()
+            except Exception as e: print("aorta cut:", e)
+            if frac is not None:
+                self.cutCombo.blockSignals(True); self.cutCombo.currentIndex = 1; self.cutCombo.blockSignals(False)
+                self.cutSlider.blockSignals(True); self.cutSlider.value = frac * 100; self.cutSlider.blockSignals(False)
         try: L.updateInset()
         except Exception: pass
-        if key == "aorta": self._status("大動脈を表示しています。径を測るときは「大動脈サイジング」を使ってください。")
+        if key == "aorta": self._status(("大動脈を長軸で切って中を見せています。ホイールで切る位置、「切る」の「切らない」で外側。" if frac is not None else "大動脈を表示しています。") + "径を測るときは「大動脈サイジング」を使ってください。")
+
+    def _vrScene(self, key):
+        """見たいものを VR で出す。できたら True。VR を作れない症例（元の CT や AI のラベルが無い）は False（→ AI の面で出す）"""
+        L = self.logic; mode = self._vrPreset(key); L._vrExtra = set()
+        def go():
+            L.vrOn = True                     # 先に「VR を出している」ことにして、下の準備の間に AI の面が一瞬出ないようにする
+            try:
+                want = ("心臓壁", "心筋", "人工物", "石灰化", "胸骨ワイヤー", "パッチ") if key == "heart" else self.SCENES[key]
+                for k in list(L.layerModels): L.visible[k] = any(k == w or (w.endswith(":") and k.startswith(w)) for w in want)      # 層の選び方も場面に合わせておく（面に切り替えた時・切る範囲）
+                names = {n: any(L.visible.get(k, False) for k in L._namesFor(n)) for n in self.layerChecks}
+                for n, cb in self.layerChecks.items(): cb.blockSignals(True); cb.checked = names[n]; cb.blockSignals(False)
+                L._applyLayerVis(); L.capBlood = False
+                if L.cutAxis == "LOCK" or self.lockCheck.checked: self.lockCheck.blockSignals(True); self.lockCheck.checked = False; self.lockCheck.blockSignals(False); L._lockN = None
+                L._vrPrepare(self._status, bool(L._vrVisible().get("bone", False)))      # 範囲（どこを画面に収めるか）を先に決める
+                L.setCut(None, getattr(L, "cutFrac", 0.5)); L.setView("A", self.fovSlider.value); frac = None
+                if key == "heart": frac = L.fourChamber()
+                elif key == "aorta":
+                    if "大動脈壁" not in L.layerModels: self._status("大動脈の長軸を探しています…"); L.buildAorta(self._status)
+                    L.visible["大動脈壁"] = "大動脈壁" in L.layerModels; frac = L.aortaCut()
+                if key == "heart" and frac is None: frac = 0.5; L.setCut("VIEW", frac)          # 心腔のラベルが無い: 正面から半分で切る
+                self.cutCombo.blockSignals(True); self.cutCombo.currentIndex = 1 if frac is not None else 0; self.cutCombo.blockSignals(False)
+                L.showVR(True, mode); self._sceneFrac = frac
+            except BaseException:
+                L.vrOn = False; L.vrDisplay = None; L._applyLayerVis(); raise
+        if not self._vrDo(go): print("[CardiacView] VR を出せないので AI の面で表示します"); return False
+        try: L.updateInset()
+        except Exception: pass
+        f = self._sceneFrac is not None
+        self._status({"heart": "心臓（VR）: 四腔断面。ホイールで切る位置、「切る」の「切らない」で全体。" if L._findChambers() is not None else "心臓（VR）。心腔のラベルが無いので、正面から切っています。",
+                      "aorta": ("大動脈（VR）: 長軸で切って中を見せています。ホイールで切る位置、「切る」の「切らない」で外側。" if f else "大動脈（VR）。") + "径を測るときは「大動脈サイジング」を使ってください。",
+                      "vessels": "全血管（VR 造影）。いらない臓器は「出す臓器」で外せます。", "body": "骨と血管（VR 造影）。いらない臓器は「出す臓器」で外せます。"}[key])
+        return True
 
     def onFourChamber(self):
+        """四腔断面: VR の心内で（VR を作れない症例・「AI の面」を選んでいる時は、面で）"""
+        L = self.logic
+        if self._isVRFirst() and L.layerModels:
+            for k, b in self.sceneButtons.items(): b.setChecked(k == "heart")
+            if getattr(L, "on4D", False): self._end4D()
+            if self._vrScene("heart"): return
+        self._fourChamberSurf()
+
+    def _fourChamberSurf(self):
         self.onVSD()
         frac = self.logic.fourChamber()
         if frac is not None:

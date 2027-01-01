@@ -8,6 +8,8 @@ from . import common          # 色合いで置き換わる名前は common.名�
 class WallMixin:
     def updateMyoCap(self):
         """心筋の切り口だけを正しく塗る（内腔の穴は空けたまま）。vtkCutter + vtkContourTriangulator"""
+        try: self.updateAortaCaps()                                          # 大動脈の壁・血栓の切り口（版 28）
+        except Exception as e: print("aorta caps:", e)
         my = self.layerModels.get("心筋")
         capNode = slicer.mrmlScene.GetFirstNodeByName("CV 心筋断面")
         if getattr(self, "on4D", False) or getattr(self, "vrOn", False):   # 4D・VR の表示中は切り口の塗りを出さない（VR の上にかぶる）
@@ -69,22 +71,37 @@ class WallMixin:
             my.GetDisplayNode().SetOpacity(max(0.15, self.capOpacity))
         self.updateMyoCap()
 
-    def _maskPointsRAS(self, mask, maxPts=20000):
-        idx = np.argwhere(mask)
+    def _maskPointsRAS(self, mask, maxPts=20000, off=(0, 0, 0)):
+        """マスクの画素の位置（RAS）。多い時は maxPts 点を選ぶ。off: マスクが全体の一部の時の、始まりの画素 (z, y, x)"""
+        idx = np.flatnonzero(mask)                                                 # 番号のまま選んでから座標にする（全部の座標を作ると、体幹の CT で 0.1 秒以上かかる）
         if len(idx) == 0: return None
         if len(idx) > maxPts: idx = idx[np.random.default_rng(0).choice(len(idx), maxPts, replace=False)]
+        idx = np.stack(np.unravel_index(idx, np.shape(mask)), 1) + np.asarray(off)
         M = vtk.vtkMatrix4x4(); self.workVolume.GetIJKToRASMatrix(M)
         A = np.array([[M.GetElement(r, c) for c in range(4)] for r in range(4)])
         ijk1 = np.c_[idx[:, 2], idx[:, 1], idx[:, 0], np.ones(len(idx))]
         return (ijk1 @ A.T)[:, :3]
 
+    def _chamberPts(self, hc):
+        """左室・左房・右室の点（RAS）。四腔断面のたびにラベルを 3 回書き出していた（0.7 秒）→ 1 回読んで覚える（ラベルか作業用の画像が変わったら読み直す）"""
+        w = self.workVolume; sg = hc.GetSegmentation(); K = ("left ventricle", "left atrium", "right ventricle"); key = (hc.GetID(), sg.GetMTime(), w.GetID(), w.GetImageData().GetMTime() if w.GetImageData() is not None else 0); c = getattr(self, "_chPts", None)
+        if c is not None and c[0] == key: return c[1]
+        L = self._labelLayers(hc, w)
+        if L is None: P = tuple(self._maskPointsRAS(self._segmentMaskArray(hc, w, (k,))) for k in K)
+        else:
+            nm = lambda i: sg.GetSegment(i).GetName().lower().replace("_", " "); L = [(a, {i: n for i, n in v.items() if any(k in nm(i) for k in K)}) for a, v in L]; L = [(a, v) for a, v in L if v]; bb = [b for b in (_bbox3(a) for a, _ in L) if b is not None]; P = (None,) * 3
+            if bb:                                                                 # ラベルのある範囲だけを見る
+                bx = tuple(slice(min(b[i].start for b in bb), max(b[i].stop for b in bb)) for i in range(3)); P = []
+                for k in K:
+                    ms = [q for q in (self._labelLUT((a[bx], v), [i for i in v if k in nm(i)]) for a, v in L) if q is not None]; P.append(self._maskPointsRAS(np.logical_or.reduce(ms) if len(ms) > 1 else ms[0], off=[b.start for b in bx]) if ms else None)
+                P = tuple(P)
+        self._chPts = ((key[0], sg.GetMTime()) + key[2:], P); return P
+
     def fourChamber(self):
         """左室の長軸と右室中心を含む面（四腔断面）で切り、その面を正面から見る。戻り値は切断位置(0..1)"""
         hc = self._findChambers()
         if hc is None or self.workVolume is None: return None
-        lv = self._maskPointsRAS(self._segmentMaskArray(hc, self.workVolume, ("left ventricle",)))
-        la = self._maskPointsRAS(self._segmentMaskArray(hc, self.workVolume, ("left atrium",)))
-        rv = self._maskPointsRAS(self._segmentMaskArray(hc, self.workVolume, ("right ventricle",)))
+        lv, la, rv = self._chamberPts(hc)
         if lv is None or la is None or rv is None: return None
         lac = la.mean(0); lvc = lv.mean(0); rvc = rv.mean(0)
         apex = lv[np.argmax(np.linalg.norm(lv - lac, axis=1))]
@@ -96,9 +113,10 @@ class WallMixin:
         r = float(np.linalg.norm(vb[1] - vb[0]) / 2) if vb is not None else self._sceneRadius()
         cn = self._camera()
         cn.SetFocalPoint(*center); cn.SetPosition(*(center + n * r * 2.2)); cn.SetViewUp(*(-axis))
-        try: self._fitParallel()                                               # 画面の縦横比に合わせて心臓全体を収める
+        cn.GetCamera().SetViewAngle(30)
+        try: self._fitParallel(recenter=bool(getattr(self, "vrOn", False)))      # 画面の縦横比に合わせて心臓全体を収める（VR は心臓だけの大きさで距離を決めるので、真ん中へ寄せて距離も合わせる。寄せないと心尖が画面の外に出る）
         except Exception as e: print('fit:', e)
-        cn.GetCamera().SetViewAngle(30); cn.ResetClippingRange()
+        cn.ResetClippingRange()
         lo, hi = self._visibleBounds()
         corners = np.array([[x, y, z] for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])])
         proj = corners @ n; dmin, dmax = proj.min(), proj.max()
@@ -121,8 +139,8 @@ class WallMixin:
         hv0 = hcAll if hcAll is not None else self._segmentMaskArray(segNode, work, ("heart",))
         hv = hv0 if hvv is None else (hvv if hv0 is None else (hv0 | hvv))
         if hv is None: return False
-        hv = ndimage.gaussian_filter(hv.astype(np.float32), 1.2 / sp) > 0.5
-        region = ndimage.distance_transform_edt(~hv, sampling=work.GetSpacing()[::-1]) <= (4.0 if hcAll is not None else 2.4)
+        hv = _gauss(hv.astype(np.float32), 1.2 / sp) > 0.5
+        region = _withinMM(hv, 4.0 if hcAll is not None else 2.4, work.GetSpacing()[::-1])
         c = self._cal()
         wall = (arr >= c["wall_lo"]) & (arr <= c["wall_hi"]) & region
         cav = None
@@ -136,10 +154,10 @@ class WallMixin:
         lumen = np.zeros_like(wall) if lumen is None else lumen.astype(bool)   # "heart"（心臓全体）は内腔ではないので入れない
         if cav is not None: lumen |= cav
         # AI の全身ラベルは 3mm 格子で作られていてカクカク → ラベル由来の内腔は強めに（約1.8mm）ならす
-        lumen = ndimage.gaussian_filter(lumen.astype(np.float32), 1.8 / sp) > 0.5
+        lumen = _gauss(lumen.astype(np.float32), 1.8 / sp) > 0.5
         # ラベルの切れ目（大動脈基部・バルサルバ洞、LVOT など）も内腔として扱う: 心臓まわりで造影された血液
         bl = (arr >= c["blood_lo"]) & (arr <= 3000) & region
-        bl = ndimage.gaussian_filter(bl.astype(np.float32), 0.8 / sp) > 0.5
+        bl = _gauss(bl.astype(np.float32), 0.8 / sp) > 0.5
         nLab = int(lumen.sum()); lumen |= bl
         print(f"内腔: ラベル {nLab} + 造影血液（ラベル外）{int(lumen.sum()) - nLab} ボクセル")
         if cav is not None: wall &= ~lumen

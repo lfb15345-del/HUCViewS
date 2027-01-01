@@ -111,6 +111,51 @@ def repairCaseFile(path):
     return bak
 
 
+def caseForThisOS(path):
+    """Windows の Slicer が保存した症例は、中のファイル名の日本語が Windows の文字コードで入っていて（UTF-8 の印も無い）、Linux・Mac では名前が化けて開けない。
+    → 名前だけ直した写しを一時フォルダに作り、その場所を返す（元のファイルは変えない。呼んだ側が使い終わったら消す）。直す必要が無ければ path をそのまま返す"""
+    import sys, zipfile, shutil
+    if sys.platform == "win32": return path
+    try:
+        with zipfile.ZipFile(path) as z:
+            bad = [i for i in z.infolist() if not i.flag_bits & 0x800 and any(ord(c) > 127 for c in i.filename)]
+            if not bad: return path
+            raw = [i.orig_filename.encode("cp437") for i in bad]
+            try: [r.decode("utf-8") for r in raw]; return path                   # 印が無いだけで、中身は UTF-8（そのまま開ける）
+            except UnicodeDecodeError: names = {i.orig_filename: r.decode("cp932") for i, r in zip(bad, raw)}
+            tmp = os.path.join(slicer.app.temporaryPath, f"hucv_case_{os.getpid()}_{time.time_ns()}.mrb")
+            try:
+                with zipfile.ZipFile(tmp, "w", zipfile.ZIP_STORED, allowZip64=True) as out:
+                    for i in z.infolist():
+                        n = names.get(i.orig_filename, i.filename)
+                        if n.endswith("/"): out.writestr(zipfile.ZipInfo(n, i.date_time), b""); continue
+                        with z.open(i) as f, out.open(zipfile.ZipInfo(n, i.date_time), "w", force_zip64=True) as g: shutil.copyfileobj(f, g, 4 << 20)
+            except Exception:
+                if os.path.exists(tmp): os.remove(tmp)
+                raise
+        print("[HeartView] Windows で保存した症例: 中のファイル名の文字を直して開きます"); return tmp
+    except Exception as e:
+        print("[HeartView] 症例のファイル名の点検:", type(e).__name__, e); return path
+
+
+def _clearScene():
+    """前の症例を片づける。AI のラベルは先に空にする（Slicer は、臓器を 1 つ消すたびにラベル全体を写すので、そのままだと 2〜3 秒かかる）"""
+    try:
+        from CardiacViewLib.common import _emptyLabels
+        _emptyLabels()
+    except Exception as e: print("[HeartView] 片付けの準備:", e)
+    slicer.mrmlScene.Clear(0)
+
+
+def _loadCaseScene(path):
+    src = caseForThisOS(path)
+    try: slicer.util.loadScene(src)
+    finally:
+        if src != path:
+            try: os.remove(src)
+            except Exception: pass
+
+
 def _safe(s, n=40):
     s = re.sub(r'[\\/:*?"<>|\s%\x00-\x1f\x7f]+', "_", str(s or "")).strip("_. ")   # 制御文字（日本語の説明に混ざる ESC など）は Windows のファイル名に使えない → 保存に失敗する
     return s[:n].rstrip("_. ") or "x"
@@ -406,6 +451,15 @@ QWidget#cvRoot QProgressBar::chunk { background:#2f7bf6; border-radius:5px; }
 """
 
 
+
+def _warmGPU(first=True):
+    """VR の計算に使う GPU の準備を、画面を止めずに少しずつ進める（NVIDIA が無い PC では何もしない）"""
+    try:
+        from CardiacViewLib import vr_compose
+        if (first and not vr_compose.warmUp()) or vr_compose.warmStep(): return
+        qt.QTimer.singleShot(5, lambda: _warmGPU(False))
+    except Exception as e: print("GPU の準備:", e)
+
 class HeartViewWidget(ScriptedLoadableModuleWidget):
     def setup(self):
         ScriptedLoadableModuleWidget.setup(self)
@@ -508,6 +562,9 @@ class HeartViewWidget(ScriptedLoadableModuleWidget):
         self.slicerButton.connect("clicked()", self.onSlicerMode)
         self.licButton.connect("clicked()", self.onLicense)
         self.table.connect("itemSelectionChanged()", self._onSel)
+        try:                                                                       # NVIDIA の GPU の準備（1〜2 秒）を、画面が出た後に裏で済ませておく（最初の症例が早く開く）
+            qt.QTimer.singleShot(1500, _warmGPU)
+        except Exception: pass
 
     # ------------------------------------------------------------------ helpers
     def _say(self, msg):
@@ -1029,7 +1086,7 @@ class HeartViewLogic(ScriptedLoadableModuleLogic):
 
     def loadSeries(self, s):
         from DICOMLib import DICOMUtils
-        slicer.mrmlScene.Clear(0)                                  # 前の症例を消してから（取り違え・メモリ不足防止）
+        _clearScene()                                  # 前の症例を消してから（取り違え・メモリ不足防止）
         self.casePath = None; self.savedSig = None
         ids = DICOMUtils.loadSeriesByUID([s["uid"]])
         vols = [slicer.mrmlScene.GetNodeByID(i) for i in ids]
@@ -1147,8 +1204,10 @@ class HeartViewLogic(ScriptedLoadableModuleLogic):
         slicer._cvInsetCache = {}                                              # 全体図の形の覚え（前の症例の面から作ったもの）
         try:                                                                   # 3D の上の文（左上の「4D 75%」など・右上のウィンドウ）も前の症例のものを消す
             h = CardiacView._hud()                                             # （前は 4D の症例から別の症例を開くと、左上に前の 4D の位相が出たままだった）
-            for pos in ("tl", "tr"): h.set("3d", pos, None)
+            for pos in ("tl", "tr", "rst"): h.set("3d", pos, None)
         except Exception as e: print("[HeartView] hud:", e)
+        try: old._vrAheadStop()                                                # 裏で作っている途中の VR の材料
+        except Exception: pass
         try: old.__dict__.clear()
         except Exception: pass
         cv.logic = CardiacView.CardiacViewLogic()
@@ -1194,18 +1253,18 @@ class HeartViewLogic(ScriptedLoadableModuleLogic):
 
     def openCase(self, path):
         import CardiacView
-        slicer.mrmlScene.Clear(0)
+        _clearScene()
         self.casePath = None; self.savedSig = None                            # 途中で失敗しても、前の症例のファイルを「今の症例」と思ったままにしない（上書き保存で取り違えない）
         cv = slicer.modules.cardiacview.widgetRepresentation().self()
         try:
-            try: slicer.util.loadScene(path)
+            try: _loadCaseScene(path)
             except RuntimeError as e:
                 if "XML" not in str(e) and "Syntax" not in str(e): raise
                 print("[HeartView] 症例ファイルの文字を直して開き直します:", os.path.basename(path))
-                repairCaseFile(path); slicer.mrmlScene.Clear(0); slicer.util.loadScene(path)
+                repairCaseFile(path); _clearScene(); _loadCaseScene(path)
         except Exception as e:                                                # 読めないファイル: 読みかけを残さず、何も開いていない状態に戻してから知らせる
             import traceback; traceback.print_exc()
-            try: slicer.mrmlScene.Clear(0); self.resetCardiacView(cv)
+            try: _clearScene(); self.resetCardiacView(cv)
             except Exception as e2: print("[HeartView] 片付け:", e2)
             raise RuntimeError(f"このファイルは読み込めませんでした（壊れているか、症例のファイルではありません）: {os.path.basename(path)}") from e
         self.resetCardiacView(cv)

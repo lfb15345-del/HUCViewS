@@ -45,7 +45,8 @@ class WidgetBaseMixin:
                                   ("four", "four", "4画面", "3D ＋ 軸位・矢状断・冠状断")):
             add("l_" + k, text, tip, lambda k=k: self._setLayoutTb(k), True, lg).setIcon(qt.QIcon(ic.get(key, "")))
         tb.addSeparator()
-        add("fit", "全体表示", "見えているもの全体が画面に収まるように", lambda: (self.logic._fitParallel(recenter=True), self.logic._view().scheduleRender()))
+        add("fit", "全体表示", "見えているもの全体が画面に収まるように", self._fitAll)
+        add("immerse", "没入", "3D だけを画面いっぱいに、遠近のある見え方で（F11。戻る時は Esc）", lambda: self.toggleImmersive())
         b = add("wl", "W/L", "断面のウィンドウをよく使う値に")
         m = qt.QMenu(b); m.setStyleSheet(TB_STYLE)
         for name, w, l in WL_PRESETS:
@@ -53,11 +54,16 @@ class WidgetBaseMixin:
             a.connect("triggered()", lambda w=w, l=l, name=name: (self.logic.applyWL(w, l), self._status(f"断面のウィンドウ: {name}（W {w} / L {l}）")))
         m.addSeparator(); a = m.addAction("最初の値に戻す"); a.connect("triggered()", self._wlReset)
         b.setMenu(m); b.setPopupMode(qt.QToolButton.InstantPopup)
-        add("reset", "戻す", "VR と断面のウィンドウを最初の値に戻す", self._wlReset)
+        add("reset", "W/L を戻す", "VR と断面のウィンドウ（濃さ・コントラスト）を、全部まとめて最初の値に戻す", self._wlReset)
         sp = qt.QWidget(); sp.setSizePolicy(qt.QSizePolicy.Expanding, qt.QSizePolicy.Preferred); tb.addWidget(sp)
         add("camera", "画像保存", "今の画面を PNG で保存", self._savePNG)
         add("help", "操作", "マウス・キーの操作の一覧", lambda: self._showHelp(self.tbButtons["help"]))
         tb.hide()
+
+    def _fitAll(self):
+        L = self.logic; L.vrFit = "all"
+        if getattr(L, "vrOn", False) and not getattr(L, "on4D", False) and getattr(L, "vrDisplay", None) is not None and L.vrNode.GetAttribute("CV.vrSig") != L._vrSig(): self._vrDo(lambda: L._vrRefresh(self._status), "全体を出しています")     # 心臓のまわりだけを焼いていた時は、全部を焼き直す
+        L._glide(lambda: L._fitParallel(recenter=True)); L._refrac(); L._view().scheduleRender()
 
     def _setMode(self, k):
         self.logic.setRightMode(k)
@@ -69,8 +75,11 @@ class WidgetBaseMixin:
         if b is not None: b.checked = True
         self.logic.setLayout(k)
 
-    def _wlReset(self):
-        self.logic.resetWindow(); self._status("ウィンドウを最初の値に戻しました")
+    def _wlReset(self, view=None):
+        """ウィンドウを最初の値に戻す（view: "3d"・断面の名前 = その画面だけ。None = 全部）"""
+        L = self.logic; L.resetWindow(view); L._view().scheduleRender(); m = "ウィンドウを最初の値に戻しました"; self._status(m)
+        if getattr(L, "_im", None) is not None: L._flash(m)                     # 没入の間は左のパネルが見えないので、画面に出す
+        self._tbSync(); L._hudUpdate()
 
     def _savePNG(self):
         try:
@@ -86,7 +95,8 @@ class WidgetBaseMixin:
         _sq = lambda cc: f"<span style='color:rgb({int(cc[0]*255)},{int(cc[1]*255)},{int(cc[2]*255)}); font-size:15px'>■</span>"
         _rows = lambda L: "".join(f"<tr><td>{_sq(cc)}</td><td style='padding-left:6px'>{n}</td></tr>" for n, cc in L)
         self._legendHtml = ("<div style='font-size:12px'><b style='color:#4cc8f0'>血液・血管の色</b><table>" + _rows(common.LEGEND) + "</table><br>"
-                            "<b style='color:#4cc8f0'>断面（壁）の色</b><table>" + _rows(common.LEGEND_WALL) + "</table></div>")
+                            "<b style='color:#4cc8f0'>断面（壁）の色</b><table>" + _rows(common.LEGEND_WALL) + "</table><br>"
+                            "<b style='color:#4cc8f0'>大動脈の中の色</b><table>" + _rows([(n, common.ENDO_COLOR if c == "endo" else c) for n, c in LEGEND_AORTA]) + "</table></div>")
 
     def onShade(self, i):
         lv = ("なし", "ふつう", "強め")[i]
@@ -138,9 +148,13 @@ class WidgetBaseMixin:
         if b is not None and not b.checked: b.checked = True
         b = tbb.get("l_" + getattr(L, "layoutKind", "3d"))
         if b is not None and not b.checked: b.checked = True
+        b = tbb.get("reset"); hot = any(L.windowChanged(v) for v in (("3d",) if getattr(L, "layoutKind", "3d") == "3d" else ("3d", "Red", "Yellow", "Green")))
+        if b is not None and hot != getattr(self, "_wlHot", None): self._wlHot = hot; b.setStyleSheet("color:#ffd98a;" if hot else "")      # 変えてある間だけ、文字を明るく
 
     def cleanup(self):
         """モジュールを読み直す時: タイマーを止め、ツールバーと画面上の表示を片づける"""
+        try: self.leaveImmersive(); self.logic._mvStop(settle=False)
+        except Exception: pass
         for t in ("_uiTimer", "_t4D"):
             try: getattr(self, t).stop()
             except Exception: pass
@@ -155,6 +169,7 @@ class WidgetBaseMixin:
         try:
             if slicer.util.selectedModule() != "CardiacView": return
             self._tbSync(); self.logic._hudUpdate()
+            if self._imm is not None: self.leaveImmersive() if getattr(self.logic, "_im", None) is None else self._stripSync()      # 没入の途中で症例が替わった時は、枠を戻す
             L = self.logic; pn = L.layerModels.get("パッチ")                       # パッチの範囲を出している時は「推定したイメージ」と添える
             have = pn is not None and slicer.mrmlScene.IsNodePresent(pn) and pn.GetPolyData() is not None and pn.GetPolyData().GetNumberOfPoints() > 0
             on = bool(have and ((pn.GetDisplayNode() is not None and pn.GetDisplayNode().GetVisibility()) or getattr(L, "vrOn", False)))
@@ -183,6 +198,8 @@ class WidgetBaseMixin:
         except Exception as e: print("ui enter:", e)
 
     def exit(self):
+        try: self.leaveImmersive(); self.logic._mvStop(settle=False)
+        except Exception: pass
         try:                                                                  # ほかの画面（大動脈サイジングなど）へ行く時は 4D を終える（動く VR が残らない）
             if self.play4DButton.checked: self.play4DButton.checked = False
             if getattr(self.logic, "on4D", False): self.logic.show4D(False)

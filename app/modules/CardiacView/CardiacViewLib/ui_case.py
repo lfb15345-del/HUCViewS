@@ -31,7 +31,8 @@ class CaseUIMixin:
         except Exception as e: print("[CardiacView 点検] 元の CT の読み替えに失敗:", e)
         try:
             qt.QApplication.setOverrideCursor(qt.Qt.WaitCursor)
-            specs = self._layerSpecs()
+            specs = self._layerSpecs(); sc = str(qt.QSettings().value("CardiacView/scene", "heart") or "heart"); sc = sc if sc in self.sceneButtons else "heart"      # 覚えた値が壊れていても心臓の表示から
+            if self._isVRFirst(): self._vrPreset(sc)                              # 最初に出す場面の臓器・見え方で VR を作る（後で作り直さない）
             rep = self.logic.autoPipeline(vol, specs, self.boneCheck.checked, self._status)
             try:                                             # ここから下は「見せ方の準備」。失敗しても 3D はできているので、作成の失敗にはしない（入口は失敗だと症例を保存しない）
                 self.resSpin.value = self.logic.lastSpacing
@@ -40,8 +41,7 @@ class CaseUIMixin:
                 self.fillCheck.blockSignals(True); self.fillCheck.checked = True; self.fillCheck.blockSignals(False)
                 self.logic.setCapOpacity(self.capSlider.value / 100.0)
                 self.logic.updateInset()
-                sc = str(qt.QSettings().value("CardiacView/scene", "heart") or "heart")
-                self.onScene(sc if sc in self.sceneButtons else "heart", remember=False)   # 覚えた値が壊れていても心臓の表示から
+                self.onScene(sc, remember=False)
             except Exception as e:
                 import traceback; traceback.print_exc()
                 rep += f"\n⚠ 表示の準備の一部に失敗しました（{e}）。上の「見たいもの」を押し直してください"
@@ -72,10 +72,11 @@ class CaseUIMixin:
         try:
             if getattr(L, "on4D", False): self._end4D()
             if getattr(L, "vrOn", False): L.showVR(False)
-            for b in (self.vrTissueButton, self.vrBloodButton): b.blockSignals(True); b.setChecked(False); b.blockSignals(False)
+            self._syncVR()
             for d in slicer.util.getNodesByClass("vtkMRMLVolumeRenderingDisplayNode"):
                 if d.GetVisibility(): d.SetVisibility(False)
             L._vrLabel()
+            if getattr(L, "_tuneLater", False): qt.QTimer.singleShot(0, lambda: L.tunePerformance() if _cvCur() is L and not getattr(L, "vrOn", False) else None)      # 面の速さは、面を初めて出した時に測る
         except Exception as e: print("toSurfaces:", e)
 
     def onAortaSizing(self):

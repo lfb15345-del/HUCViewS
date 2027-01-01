@@ -55,6 +55,26 @@ class AutoMixin:
         except Exception as e: return "不明", (str(e) or type(e).__name__)[:60]
         return "CPU", None
 
+    def _aiCachePath(self, vol, kind):
+        """全身の AI の結果を心腔の AI に渡すための一時ファイル。別の CT の結果は渡さない（CT ごとに別の名前。全身の AI を動かす時は、前の物を消してから）"""
+        im = vol.GetImageData(); p = os.path.join(slicer.app.temporaryPath, f"hucv_ai_{os.getpid()}_{vol.GetID()}_{im.GetMTime() if im is not None else 0}.nii")
+        if kind == "total":
+            import glob
+            for f in glob.glob(os.path.join(glob.escape(slicer.app.temporaryPath), f"hucv_ai_{os.getpid()}_*.nii")):
+                try: os.remove(f)
+                except OSError: pass
+        return p
+
+    def _aiFast(self, tsl, vol, kind):
+        """拡張が AI を動かす時のプログラムを ai_run.py に替える（引数・結果の読み込みは拡張のまま）。戻り値: 全身の結果を渡す一時ファイルの場所 / None"""
+        run = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ai_run.py")
+        if not os.path.isfile(run) or not hasattr(tsl, "processVolume"): return None
+        cache = self._aiCachePath(vol, kind); pv = tsl.processVolume
+        isTS = lambda x: isinstance(x, list) and len(x) == 2 and os.path.basename(str(x[1])).startswith("TotalSegmentator")
+        sw = lambda x: [x[0], run, cache] if isTS(x) else x
+        tsl.processVolume = lambda *a, **k: pv(*[sw(x) for x in a], **{q: sw(x) for q, x in k.items()})
+        return cache
+
     def _runTS(self, vol, kind, status, label=None):
         try: import TotalSegmentator
         except ImportError as e: raise RuntimeError("AI の拡張（TotalSegmentator）が入っていません。HUCViewS のインストーラーをもう一度実行してください") from e
@@ -101,6 +121,9 @@ class AutoMixin:
             if proc.returncode != 0 and not killed[0]: raise CalledProcessError(proc.returncode, proc.args, output=proc.stdout, stderr=proc.stderr)
             return output if returnOutput else None
         tsl.logProcessOutput = _logNonBlocking
+        cache = None
+        try: cache = self._aiFast(tsl, vol, kind)                             # 無駄な繰り返しを省いて動かす（ai_run.py。だめなら今までどおり）
+        except Exception as e: print("ai fast:", e)
         import importlib.util as _iu
         if _iu.find_spec("torch") is None or _iu.find_spec("totalsegmentator") is None:   # 新しく入れた PC では初回だけ AI の部品を入れる（読み込みはしない＝速い）
             status("初回だけ AI の部品（PyTorch・TotalSegmentator）を入れています。数分〜十数分かかります…"); slicer.app.processEvents()
@@ -124,6 +147,9 @@ class AutoMixin:
             raise RuntimeError(self._aiFailText(e, tail, kind)) from e
         finally:
             if inp is not vol: slicer.mrmlScene.RemoveNode(inp)
+            if kind != "total" and cache:                                     # 使い終わった全身の結果の写しは消す
+                try: os.remove(cache)
+                except OSError: pass
         dt = time.time() - t0
         print(f"AI {kind}: {dt:.0f} 秒（渡した CT {tuple(round(x, 2) for x in inp.GetSpacing()) if inp is not vol else '元のまま'}）")
         try:                                                                  # 性能の記録用（秒・どこで動いたか。患者情報なし）
@@ -197,9 +223,9 @@ class AutoMixin:
     def autoPipeline(self, vol, specs, boneLayer, status=lambda m: None):
         """① ボタン: セグメンテーション → 閾値の自動調整 → 3D 作成 → 品質メモ"""
         if getattr(self, "_building", False): raise RuntimeError("いま作っている途中です。終わるまでお待ちください")
-        self._building = True
+        self._building = True; self._maskCache = {}                            # 作っている間だけ、書き出したラベルを覚えておく（版 28）
         try: return self._autoPipeline(vol, specs, boneLayer, status)
-        finally: self._building = False
+        finally: self._building = False; self._maskCache = None
 
     def _autoPipeline(self, vol, specs, boneLayer, status):
         t0 = time.time()
@@ -295,7 +321,7 @@ class AutoMixin:
         for n in slicer.util.getNodesByClass("vtkMRMLModelNode"):
             nm = n.GetName()
             if nm == "CV パッチの範囲（元の塊）": n.SetName("cv_patch_blob"); continue          # 昨日の版で保存した症例: 隠した元の塊は層にしない
-            if not nm.startswith("CV ") or nm == "CV 心筋断面": continue
+            if not nm.startswith("CV ") or nm in CAP_NODES: continue
             key = nm[3:]; self.layerModels[key] = n
             d = n.GetDisplayNode(); self.visible[key] = bool(d.GetVisibility()) if d else False
         if "心筋" in self.layerModels: self.visible["心筋"] = True
@@ -352,6 +378,9 @@ class AutoMixin:
         self._updateBounds()
         try: self.studioLighting(self._bg(), ssao=True)
         except Exception: pass
+        for nm in CAP_NODES:                                                 # 保存した時の切り口は隠す（開いた時は切っていない）
+            cap = slicer.mrmlScene.GetFirstNodeByName(nm)
+            if cap is not None and cap.GetDisplayNode() is not None: cap.GetDisplayNode().SetVisibility(False)
         try: self.applyPalette(common.CUR_PALETTE, rebuildVR=False)               # 保存した症例も、今の色合いで
         except Exception as e: print("palette:", e)
         return len(self.layerModels)

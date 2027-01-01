@@ -88,6 +88,7 @@ class LayoutMixin:
 
     def _fitParallel(self, margin=1.08, recenter=False):
         """画面の縦横比を考えて、見えているもの全体を収める（細い画面でも横が切れない）。形の点を画面の向きに投影して測る"""
+        if getattr(self, "_fly", None) is not None: return                       # 血管・心臓の中にいる間は、動かさない
         vn = self._viewNode(); cam = self._camera().GetCamera()
         P = self._shownPoints()
         if P is None: return
@@ -100,6 +101,7 @@ class LayoutMixin:
             cam.SetFocalPoint(*fp); cam.SetPosition(*p); u = u - (u.max() + u.min()) / 2; r = r - (r.max() + r.min()) / 2
         hu = float(np.max(np.abs(u))); hr = float(np.max(np.abs(r)))
         need = max(hu, hr / asp) * margin * (1.15 if getattr(self, "on4D", False) else 1.0)   # 4D は心臓のまわりも少し描くので余白を多めに
+        self._fitNeed = need
         if vn.GetRenderMode() == vn.Orthographic:
             cam.SetParallelScale(need)
         elif recenter:
@@ -112,6 +114,8 @@ class LayoutMixin:
     def _shownPoints(self, maxPts=40000):
         """今 3D に出ている形の点（間引き）。隠した骨・軟部組織は入れない。VR・4D の時は心臓・血管"""
         from vtk.util.numpy_support import vtk_to_numpy
+        P = self._vrShownPts()
+        if P is not None: return P
         vr = getattr(self, "vrOn", False) or getattr(self, "on4D", False); arrs = []
         heart = [k for k in self.layerModels if "心臓壁" in k] or [k for k in self.layerModels if not any(x in k for x in ("軟部", "骨", "人工物"))]
         for name, n in self.layerModels.items():                              # VR・4D は心臓のまわりだけを描くので、心臓の範囲で合わせる
@@ -156,6 +160,7 @@ class LayoutMixin:
 
     def applyWL(self, w, l):
         """断面のウィンドウを決まった値に（いま断面に出ている CT すべて）"""
+        if getattr(self, "_wlBase", None) is None: self._stdSliceWL()          # まだ断面を出していない時に選んだ: 「戻す」の戻り先（心臓用の値）を先に決めておく
         lm = slicer.app.layoutManager(); done = set()
         vols = [getattr(self, "sourceVolume", None)]
         for nm in lm.sliceViewNames():
@@ -190,8 +195,9 @@ class LayoutMixin:
             w = lm.sliceWidget(nm)
             vis = w is not None and kind in ("four", "cut") and w.isVisible()
             if not vis:
-                for pos in ("tl", "L", "R", "T", "B"): h.set(nm, pos, None)
+                for pos in ("tl", "L", "R", "T", "B", "rst"): h.set(nm, pos, None)
                 continue
+            h.set(nm, "rst", h.RST if self.windowChanged(nm) else None)
             try:
                 M = w.mrmlSliceNode().GetSliceToRAS()
                 x = np.array([M.GetElement(i, 0) for i in range(3)]); y = np.array([M.GetElement(i, 1) for i in range(3)])
@@ -207,7 +213,14 @@ class LayoutMixin:
                 let = lambda v: ("RL", "AP", "SI")[int(np.argmax(np.abs(v)))][0 if v[int(np.argmax(np.abs(v)))] > 0 else 1]
                 h.set(nm, "R", let(x)); h.set(nm, "L", let(-x)); h.set(nm, "T", let(y)); h.set(nm, "B", let(-y))
             except Exception as e: print("hud:", e)
+        h.set("3d", "rst", h.RST if self.windowChanged("3d") and self._rstShow() else None)
         h.placeAll()
+
+    def _rstShow(self):
+        """3D の「ウィンドウを戻す」を出してよい時か: 没入の間は、下の帯と一緒に出て一緒に消える"""
+        if getattr(self, "_im", None) is None: return True
+        try: s = slicer.modules.cardiacview.widgetRepresentation().self()._strip; return s is None or bool(s.visible)
+        except Exception: return True
 
 
     def _viewSizeWatch(self):
@@ -229,7 +242,7 @@ class LayoutMixin:
             last = getattr(self, "_lastSize", None)
             if last == (W, H): return
             self._lastSize = (W, H)
-            if last is not None:
+            if last is not None and getattr(self, "_fly", None) is None:
                 a0 = min(1.0, last[0] / float(last[1])); a1 = min(1.0, W / float(H))
                 if abs(a0 - a1) > 1e-3:                                           # 細くなったら引いて、太くなったら戻す（横が切れない）
                     cam = self._camera().GetCamera(); f = a0 / a1
@@ -238,6 +251,7 @@ class LayoutMixin:
                         fp = np.array(cam.GetFocalPoint()); p = np.array(cam.GetPosition()); cam.SetPosition(*(fp + (p - fp) * f))
                     caller.ResetCameraClippingRange()
             self._layoutOverlay(W, H)
+            if not getattr(self, "_vrMoving", False): self._vrFast(False)             # 画面が大きくなった → その大きさで待たせない画質に（動かしている間は、次のマウスの動きで決まる）
         except Exception as e: print("view size:", e)
 
     def _layoutOverlay(self, W, H):
@@ -314,8 +328,7 @@ class LayoutMixin:
             slicer.util.setSliceViewerLayers(background=src, foreground=None, label=None, fit=False)
             d = src.GetDisplayNode()
             if d is not None and not getattr(self, "_mprWL", False):
-                c = self._cal(); lo = float(c.get("fat", -80)) - 60; hi = float(c.get("blood", 350)) + 250
-                d.SetAutoWindowLevel(False); d.SetWindowLevel(hi - lo, (hi + lo) / 2); self._mprWL = True
+                self._stdSliceWL(); self._mprWL = True
             if kind == "four": self.resetMPR(render=False); qt.QTimer.singleShot(150, lambda: self.resetMPR())   # 画面割りが決まってから大きさをそろえる
             self.setOutlines2D(getattr(self, "outlines2D", False))
             for nm in ("Red", "Yellow", "Green"):

@@ -25,6 +25,7 @@ class WidgetBuildMixin:
         self._buildSlicePage(pages)
         self._buildMeasurePage(pages)
         self._buildSettingsPage(pages)
+        self._buildSurfCard(pages)
         self._arrangeParts(v, pages)
         self._connectSignals()
 
@@ -84,8 +85,8 @@ class WidgetBuildMixin:
         r = qt.QHBoxLayout(); r.setSpacing(4); c.addLayout(r)
         self.sceneButtons = {}
         for key, text, tip in (("heart", "心臓", "四腔断面で心臓の中を見る"),
-                               ("aorta", "大動脈", "大動脈（弓部分枝〜腸骨動脈、撮影範囲の分）を切らずに全体で。人工物・石灰化も表示"),
-                               ("vessels", "全血管", "動脈・静脈・肺血管をすべて切らずに見る"),
+                               ("aorta", "大動脈", "大動脈（弓部分枝〜腸骨動脈、撮影範囲の分）を長軸で切って、中（内膜・ステント・血栓・膜）を見る。外側は「切る」の「切らない」で"),
+                               ("vessels", "全血管", "心臓・動脈・静脈・肺血管をすべて切らずに見る（造影）"),
                                ("body", "骨＋血管", "骨と血管を一緒に（位置関係・術前のオリエンテーション）")):
             b = B(text, "seg", tip, checkable=True); b.setMinimumHeight(30); r.addWidget(b, 1); self.sceneButtons[key] = b
 
@@ -116,7 +117,7 @@ class WidgetBuildMixin:
         r = qt.QHBoxLayout(); r.setSpacing(4); c.addLayout(r)
         self.wl4DButton = B("ウィンドウを戻す", None, "4D の VR と断面のウィンドウ（濃さ・コントラスト）を最初の値に戻す"); r.addWidget(self.wl4DButton); self.wl4DButton.hide()
         r.addStretch(1)
-        self.end4DButton = B("4D を終了", None, "4D をやめて、AI で作った面・色分け VR の表示に戻る"); r.addWidget(self.end4DButton)
+        self.end4DButton = B("4D を終了", None, "4D をやめて、前の表示に戻る"); r.addWidget(self.end4DButton)
         self.box4D.hide()
 
     def _buildRightDragCard(self, v):
@@ -158,34 +159,35 @@ class WidgetBuildMixin:
         vtips = {"A": "正面から", "L": "左から", "R": "右から", "S": "頭側から", "P": "背側から", "SURG": "術者の視点（胸骨正中切開）"}
         for lab, key in [("前", "A"), ("左", "L"), ("右", "R"), ("上", "S"), ("後", "P"), ("術者", "SURG")]:
             b = B(lab, "tool", vtips[key]); r.addWidget(b, 1); self.viewButtons[key] = b
-
-        card, c, _ = self._card(P, "描画")
         r = qt.QHBoxLayout(); r.setSpacing(4); c.addLayout(r)
-        self.heartOnlyButton = B("色分け面", None, "心臓・血管を AI の面で表示（血液を部位ごとに色分け）"); r.addWidget(self.heartOnlyButton, 1)
-        self.vrTissueButton = B("VR 心内", "vr", "元の CT をそのまま立体に（ボリュームレンダリング）。弁・乳頭筋・肉柱・中隔が見える。\n左右ボタン同時ドラッグでウィンドウを調整", checkable=True)
-        self.vrBloodButton = B("VR 造影", "vr", "造影された血液を立体に（ボリュームレンダリング）", checkable=True)
-        r.addWidget(self.vrTissueButton, 1); r.addWidget(self.vrBloodButton, 1)
+        self.immButton = B("没入（全画面）", None, "3D だけを画面いっぱいに、遠近のある見え方で（F11。戻る時は Esc）"); r.addWidget(self.immButton, 1)
+        self.insideButton = B("中に入る", None, "大動脈・心臓の中を、内視鏡のように進む。ホイールで進む・戻る、ドラッグで見回す"); r.addWidget(self.insideButton, 1)
 
-        card, c, hdL = self._card(P, "レイヤー"); self._layerLay = c
-        g = qt.QGridLayout(); g.setHorizontalSpacing(10); g.setVerticalSpacing(4); c.addLayout(g)
-        self.layerChecks = {}
-        for k, name in enumerate(("心臓壁", "心筋", "血液・血管", "軟部組織", "骨", "人工物・石灰化", "パッチ")):
-            cb = qt.QCheckBox("心筋（AI）" if name == "心筋" else name); cb.checked = True; g.addWidget(cb, k // 2, k % 2); self.layerChecks[name] = cb
-            if name == "心筋": cb.setToolTip("心筋は AI（TotalSegmentator）のラベルから作っています。欠損を塗りつぶすことがあるので、外すと CT 値だけの壁が見えます")
-            if name == "人工物・石灰化": cb.setToolTip("金属（人工弁のリング・ステント・クリップ・胸骨ワイヤー）= 銀、石灰化 = 黄白")
-            if name == "パッチ": cb.setToolTip("術後の CT から自動で出したパッチの範囲（緑）。左室と右室の血液を 2 mm 以下の薄い仕切りだけで隔てている所（術前の CT があれば、術前の穴・術前から同じ所も区別）")
-        _it = lambda n, cc: f'<span style="white-space:nowrap"><span style="color:rgb({int(cc[0]*255)},{int(cc[1]*255)},{int(cc[2]*255)})">■</span>{n}</span>'
-        leg = " &nbsp;".join(_it(n, cc) for n, cc in common.LEGEND)
-        leg2 = " &nbsp;".join(_it(n, cc) for n, cc in common.LEGEND_WALL)
-        self.legend = Lb("血液: " + leg + "<br>断面: " + leg2, "muted"); self.legend.setWordWrap(True); c.addWidget(self.legend); self.legend.hide()
-        self._makeLegend()
-        lgb = B("色の見方", "ghost", "色分けの意味"); hdL.addWidget(lgb); lgb.connect("clicked()", lambda: self._popup(lgb, self._legendHtml))
-
-        card, c, _ = self._card(P, "心筋・壁")
+        card, c, _ = self._card(P, "VR（CT をそのまま立体に）")
         r = qt.QHBoxLayout(); r.setSpacing(4); c.addLayout(r)
-        self.vsdButton = B("心筋の断面", None, "心筋を断面で見る（VSD・中隔）"); r.addWidget(self.vsdButton, 1)
+        self.vrBloodButton = B("造影", "vr", "造影された血液の形。血管の走行・内腔・冠動脈を見る。\n左右ボタン同時ドラッグでウィンドウ（濃さ）を調整", checkable=True)
+        self.vrTissueButton = B("心内", "vr", "血液を透明にして、弁・乳頭筋・肉柱・中隔・大動脈の壁と血栓・ステントを見る。切って使うと見やすい。\n左右ボタン同時ドラッグでウィンドウ（濃さ）を調整", checkable=True)
+        self.vrOuterButton = B("外観", "vr", "心臓・血管の外側の形。切ると中身（血液・壁）が詰まって見える。\n左右ボタン同時ドラッグでウィンドウ（濃さ）を調整", checkable=True)
+        self.vrButtons = {"blood": self.vrBloodButton, "tissue": self.vrTissueButton, "outer": self.vrOuterButton}
+        for b in self.vrButtons.values(): r.addWidget(b, 1)
+        r = qt.QHBoxLayout(); r.setSpacing(4); c.addLayout(r); r.addWidget(Lb("色", "muted"))
+        self.vrColorButtons = {}; cg = qt.QButtonGroup(card); cg.setExclusive(True); self._vrColorGroup = cg
+        for key, lab, tip in (("organ", "臓器ごと", "部屋・血管を臓器ごとに色分け（右の色の印）"), ("natural", "自然な色", "血液・筋肉・脂肪の自然な色")):
+            b = B(lab, "seg", tip, checkable=True); cg.addButton(b); r.addWidget(b, 1); self.vrColorButtons[key] = b
+        self.vrColorButtons[self.logic.vrColor()].checked = True
+        r = qt.QHBoxLayout(); r.setSpacing(4); c.addLayout(r); r.addWidget(Lb("出す臓器", "muted")); r.addStretch(1)
+        self.vrAllButton = B("全部出す", "ghost", "骨のほかを全部出す"); r.addWidget(self.vrAllButton)
+        g = qt.QGridLayout(); g.setHorizontalSpacing(2); g.setVerticalSpacing(1); g.setColumnStretch(0, 1); g.setColumnStretch(2, 1); c.addLayout(g)
+        self.organChecks = {}; self.organOnly = {}; vis = self.logic._vrVisible()
+        for i, (k, name, *_) in enumerate(self.logic.VR_ORGANS + self.logic.VR_EXTRA):
+            cb = qt.QCheckBox(name); cb.checked = bool(vis.get(k, True)); cb.setToolTip(self.logic.VR_TIPS.get(k, name)); b = B("だけ", "ghost", f"{name}だけを出す（もう一度押すと全部）")
+            self.organChecks[k] = cb; self.organOnly[k] = b; cb.hide(); b.hide()
+        self._organGrid = g; self._organShown = None
+        self.vrNoteLabel = Lb("", "muted"); self.vrNoteLabel.setWordWrap(True); c.addWidget(self.vrNoteLabel); self.vrNoteLabel.hide()
+
+        card, c, _ = self._card(P, "四腔断面・パッチ")
+        r = qt.QHBoxLayout(); r.setSpacing(4); c.addLayout(r)
         self.fourChButton = B("四腔断面", None, "左室・右室・中隔・両心房が一度に見える面で切る"); r.addWidget(self.fourChButton, 1)
-        self.lumenButton = B("内腔を見る", None, "壁だけ・中は空洞"); r.addWidget(self.lumenButton); self.lumenButton.hide()
         r = qt.QHBoxLayout(); r.setSpacing(4); c.addLayout(r); r.addWidget(Lb("パッチ", "muted"))
         self.patchLButton = B("左室側から", None, "パッチを左室側から正面に見て、手前（左室の自由壁側）を切る。VR 心内なら左室の中で切るので、中隔の肉柱・乳頭筋とパッチの縁が立体で見える"); r.addWidget(self.patchLButton, 1)
         self.patchRButton = B("右室側から", None, "パッチを右室側から正面に見て、手前（右室の自由壁側）を切る。VR 心内なら右室の中で切るので、右室側の肉柱・調節帯とパッチの縁が立体で見える"); r.addWidget(self.patchRButton, 1)
@@ -197,19 +199,6 @@ class WidgetBuildMixin:
         self.autoPatchButton = B("パッチを自動で探す", None, "左室と右室の血液の間が 2 mm 以下の薄い仕切り（本来の中隔は 8〜10 mm）を探してパッチにする。1 例 数十秒〜1 分（術前 CT の心腔を初めて認識する時は +4 分）。研究・教育用の推定"); r.addWidget(self.autoPatchButton, 1)
         self.patchRemoveButton = B("違う所を外す", None, "押してから、違うパッチのかたまりをクリック（何個でも）。もう一度押すと終わり", checkable=True); r.addWidget(self.patchRemoveButton)
         self.patchRemoveUndoButton = B("1つ戻す", "ghost", "外したかたまりを 1 つ戻す"); r.addWidget(self.patchRemoveUndoButton)
-        r = qt.QHBoxLayout(); r.setSpacing(6); c.addLayout(r); r.addWidget(Lb("濃さ", "muted"))
-        self.capSlider = ctk.ctkSliderWidget(); self.capSlider.minimum = 0; self.capSlider.maximum = 100; self.capSlider.suffix = " %"
-        self.capSlider.setToolTip("心筋の断面の濃さ")
-        try: self.capSlider.value = float(qt.QSettings().value("CardiacView/capOpacityV2", 30))   # 初期値 30%
-        except Exception: self.capSlider.value = 30
-        r.addWidget(self.capSlider, 1)
-        self.fillCheck = qt.QCheckBox("薄い壁の穴を補う"); self.fillCheck.checked = True
-        self.fillCheck.setToolTip("ON: 部分容積で欠けた薄い壁（心房・大血管）を内腔の外側に約2.4mm足して閉じる。補った所はグレー。\n"
-                                  "OFF: CT 値（-20〜175HU）だけで壁を作る。本物の欠損もアーチファクトの穴もそのまま見える。")
-        c.addWidget(self.fillCheck)
-        self.synthCheck = qt.QCheckBox("補った所をグレーで示す"); self.synthCheck.checked = True
-        self.synthCheck.setToolTip("OFF にすると補った壁も同じ色で表示（見た目重視・発表用）。感染などの本物の穴との区別には ON で確認。")
-        c.addWidget(self.synthCheck)
 
     def _buildCutPage(self, pages):
         """切る"""
@@ -351,12 +340,13 @@ class WidgetBuildMixin:
         try: self.bgCombo.currentIndex = max(0, min(2, int(qt.QSettings().value("CardiacView/bg", 0) or 0)))   # 前に選んだ背景（欄と画面を合わせる）
         except Exception: pass
         self.paletteCombo = qt.QComboBox(); self.paletteCombo.addItems(["リアル（深紅・金・薄紫）", "赤と青", "落ち着いた（前の色）"])
-        self.paletteCombo.setToolTip("面と VR の色合い。分け方は同じで、色の濃さと光沢だけ変わる")
-        self.paletteCombo.currentIndex = {"リアル": 0, "赤と青": 1}.get(common.CUR_PALETTE, 2); f.addRow(Lb("色合い", "muted"), self.paletteCombo)
+        self.paletteCombo.setToolTip("AI の面の色合い。分け方は同じで、色の濃さと光沢だけ変わる（VR の色は「表示」の「色」で）")
+        self.paletteCombo.currentIndex = {"リアル": 0, "赤と青": 1}.get(common.CUR_PALETTE, 2); f.addRow(Lb("面の色合い", "muted"), self.paletteCombo)
         self.glossSlider = ctk.ctkSliderWidget(); self.glossSlider.minimum = 0; self.glossSlider.maximum = 100; self.glossSlider.value = 50; f.addRow(Lb("光沢", "muted"), self.glossSlider)
         self.opacitySlider = ctk.ctkSliderWidget(); self.opacitySlider.minimum = 0; self.opacitySlider.maximum = 100; self.opacitySlider.value = 100; f.addRow(Lb("血液の不透明度", "muted"), self.opacitySlider)
         self.fovSlider = ctk.ctkSliderWidget(); self.fovSlider.minimum = 15; self.fovSlider.maximum = 120; self.fovSlider.value = 30; f.addRow(Lb("視野角", "muted"), self.fovSlider)
         self.ssaoCheck = qt.QCheckBox("陰影で奥行きを出す（環境光遮蔽）"); self.ssaoCheck.checked = True; c.addWidget(self.ssaoCheck); self.ssaoCheck.hide()
+        self.smoothCheck = qt.QCheckBox("なめらかな動き（回した余韻・視点の移動・拡大）"); self.smoothCheck.setToolTip("外すと、離した所・押した所でぴたりと止まる（前の版と同じ）"); c.addWidget(self.smoothCheck)
         self.shadeCombo = qt.QComboBox(); self.shadeCombo.addItems(["なし", "ふつう", "強め"])
         self.shadeCombo.setToolTip("面: 環境光遮蔽（くぼみが暗くなる）と光の当たり方の差。VR: 環境光を下げてメリハリ。重い PC では自動で 1 段下げる")
         try: _lv = str(qt.QSettings().value("HUCViewS/shading") or "ふつう")
@@ -369,6 +359,48 @@ class WidgetBuildMixin:
         self.distButton = B("距離", "tool", "Slicer 標準の距離マーカー"); self.angleButton = B("角度", "tool", "Slicer 標準の角度マーカー"); self.curveButton = B("閉曲線", "tool", "Slicer 標準の閉曲線マーカー")
         for b in (self.distButton, self.angleButton, self.curveButton): r.addWidget(b, 1)
         self.saveButton = B("シーンを保存（.mrb）", None, "表示・計測をまとめて 1 ファイルに保存"); c.addWidget(self.saveButton)
+
+    def _buildSurfCard(self, pages):
+        """AI の面（参考）: AI のラベルの輪郭をなめらかにした面。VR より細かい形が落ちるので、ふだんの表示には使わない（版 28 で「表示」から「設定」へ。
+        パッチ・全体図・切る位置の計算はこの面を使うので、作ること自体は続ける）"""
+        B, Lb = self._btn, self._lab
+        P = pages["設定"]
+        card, c, hdL = self._card(P, "AI の面（参考）"); self._layerLay = c
+        hn = Lb("AI のラベルの輪郭をなめらかにした面です。CT の細かい形は落ちています。", "muted"); hn.setWordWrap(True); c.addWidget(hn)
+        r = qt.QHBoxLayout(); r.setSpacing(4); c.addLayout(r)
+        self.heartOnlyButton = B("色分け面", None, "心臓・血管を AI の面で表示（血液を部位ごとに色分け）"); r.addWidget(self.heartOnlyButton, 1)
+        self.vsdButton = B("心筋の断面", None, "心筋を AI の面の断面で見る（VSD・中隔）"); r.addWidget(self.vsdButton, 1)
+        self.lumenButton = B("内腔を見る", None, "壁だけ・中は空洞"); r.addWidget(self.lumenButton); self.lumenButton.hide()
+        self.surfFirstCheck = qt.QCheckBox("見たいもの・開いた時に、VR でなくこの面を出す"); self.surfFirstCheck.checked = not self._isVRFirst()
+        self.surfFirstCheck.setToolTip("前の版の表示に戻す。VR が重い PC 用"); c.addWidget(self.surfFirstCheck)
+        g = qt.QGridLayout(); g.setHorizontalSpacing(10); g.setVerticalSpacing(4); c.addLayout(g)
+        self.layerChecks = {}
+        for k, name in enumerate(("心臓壁", "心筋", "血液・血管", "軟部組織", "骨", "人工物・石灰化", "パッチ", "大動脈の壁・血栓")):
+            cb = qt.QCheckBox("心筋（AI）" if name == "心筋" else name); cb.checked = True; g.addWidget(cb, k // 2, k % 2); self.layerChecks[name] = cb
+            if name == "心筋": cb.setToolTip("心筋は AI（TotalSegmentator）のラベルから作っています。欠損を塗りつぶすことがあるので、外すと CT 値だけの壁が見えます")
+            if name == "大動脈の壁・血栓": cb.setToolTip("大動脈の壁（外側 = 赤、内膜 = 桃、ステントの範囲の内側 = 青、内腔を仕切る膜 = 山吹）と、血栓・瘤の中 = 茶。\n壁の厚みは CT では測れないので、決まった厚みで付けた見せかけです（厚みの計測には使えません）")
+            if name == "人工物・石灰化": cb.setToolTip("金属（人工弁のリング・ステント・クリップ・胸骨ワイヤー）= 銀、石灰化 = 黄白")
+            if name == "パッチ": cb.setToolTip("術後の CT から自動で出したパッチの範囲（緑）。左室と右室の血液を 2 mm 以下の薄い仕切りだけで隔てている所（術前の CT があれば、術前の穴・術前から同じ所も区別）")
+        _it = lambda n, cc: f'<span style="white-space:nowrap"><span style="color:rgb({int(cc[0]*255)},{int(cc[1]*255)},{int(cc[2]*255)})">■</span>{n}</span>'
+        leg = " &nbsp;".join(_it(n, cc) for n, cc in common.LEGEND)
+        leg2 = " &nbsp;".join(_it(n, cc) for n, cc in common.LEGEND_WALL)
+        self.legend = Lb("血液: " + leg + "<br>断面: " + leg2, "muted"); self.legend.setWordWrap(True); c.addWidget(self.legend); self.legend.hide()
+        self._makeLegend()
+        lgb = B("色の見方", "ghost", "色分けの意味"); hdL.addWidget(lgb); lgb.connect("clicked()", lambda: self._popup(lgb, self._legendHtml))
+
+        r = qt.QHBoxLayout(); r.setSpacing(6); c.addLayout(r); r.addWidget(Lb("濃さ", "muted"))
+        self.capSlider = ctk.ctkSliderWidget(); self.capSlider.minimum = 0; self.capSlider.maximum = 100; self.capSlider.suffix = " %"
+        self.capSlider.setToolTip("心筋の断面の濃さ")
+        try: self.capSlider.value = float(qt.QSettings().value("CardiacView/capOpacityV2", 30))   # 初期値 30%
+        except Exception: self.capSlider.value = 30
+        r.addWidget(self.capSlider, 1)
+        self.fillCheck = qt.QCheckBox("薄い壁の穴を補う"); self.fillCheck.checked = True
+        self.fillCheck.setToolTip("ON: 部分容積で欠けた薄い壁（心房・大血管）を内腔の外側に約2.4mm足して閉じる。補った所はグレー。\n"
+                                  "OFF: CT 値（-20〜175HU）だけで壁を作る。本物の欠損もアーチファクトの穴もそのまま見える。")
+        c.addWidget(self.fillCheck)
+        self.synthCheck = qt.QCheckBox("補った所をグレーで示す"); self.synthCheck.checked = True
+        self.synthCheck.setToolTip("OFF にすると補った壁も同じ色で表示（見た目重視・発表用）。感染などの本物の穴との区別には ON で確認。")
+        c.addWidget(self.synthCheck)
 
     def _arrangeParts(self, v, pages):
         """置き場所の整理（同じものを 2 か所に置かない。専門的な設定は「設定」へ）"""
@@ -403,7 +435,7 @@ class WidgetBuildMixin:
         self.cutPlus.connect("clicked()", lambda: self._nudge(+self.stepSpin.value))
         self.stepSpin.connect("valueChanged(double)", self._onStepChanged)
         for key, b in self.viewButtons.items():
-            b.connect("clicked()", lambda k=key: self.logic.setView(k, self.fovSlider.value))
+            b.connect("clicked()", lambda k=key: self.logic._glide(lambda: self.logic.setView(k, self.fovSlider.value)))
         for name, cb in self.layerChecks.items():
             cb.connect("toggled(bool)", lambda v, n=name: self._onLayerCheck(n, v))
         self.heartOnlyButton.connect("clicked()", self.onHeartOnly)
@@ -420,7 +452,13 @@ class WidgetBuildMixin:
         self.capSlider.connect("valueChanged(double)", self._onCapChanged)
         self.fillCheck.connect("toggled(bool)", self._onFillToggled)
         self.synthCheck.connect("toggled(bool)", self._onSynthToggled)
-        self.vrTissueButton.connect("clicked()", lambda: self._onVR("tissue"))
+        for key, b in self.vrButtons.items(): b.connect("clicked()", lambda k=key: self._onVR(k))
+        for key, b in self.vrColorButtons.items(): b.connect("clicked()", lambda k=key: self._onVRColor(k))
+        self.organTimer = qt.QTimer(); self.organTimer.setSingleShot(True); self.organTimer.setInterval(350); self.organTimer.connect("timeout()", self._applyOrgans)     # 続けて押した分は 1 回にまとめて作り直す
+        for key, cb in self.organChecks.items():
+            cb.connect("toggled(bool)", lambda on: self.organTimer.start()); self.organOnly[key].connect("clicked()", lambda k=key: self._onOrganOnly(k))
+        self.vrAllButton.connect("clicked()", lambda: self._onOrganOnly("all"))
+        self.surfFirstCheck.connect("toggled(bool)", self._onSurfFirst)
         for key, b in self.layoutButtons.items(): b.connect("clicked()", lambda k=key: self.logic.setLayout(k))
         self.obliqueCheck.connect("toggled(bool)", lambda on: self.logic.setObliqueHandles(on))
         self.slabCombo.connect("currentIndexChanged(int)", lambda i: self.logic.setSlab([0, 5, 10, 20, 40][i]))
@@ -435,7 +473,6 @@ class WidgetBuildMixin:
         for key, b in self.measureButtons.items():
             b.connect("clicked()", lambda k=key: (self.logic.startMeasure(k), self._status(msgs[k] + "（3D の面・VR の上、または断面）")))
         self.rulerClearButton.connect("clicked()", lambda: self.logic.clearRulers())   # 押した時のロジックで（入口が症例ごとにロジックを作り直す）
-        self.vrBloodButton.connect("clicked()", lambda: self._onVR("blood"))
         self.bgCombo.connect("currentIndexChanged(int)", lambda i: self.logic.setBackground(i))
         self.paletteCombo.connect("currentIndexChanged(int)", self.onPalette)
         self.shadeCombo.connect("currentIndexChanged(int)", self.onShade)
@@ -459,4 +496,4 @@ class WidgetBuildMixin:
         self.wl4DButton.connect("clicked()", lambda: (self.logic.resetWindow(), self._status("ウィンドウを最初の値に戻しました")))
         self._t4D = qt.QTimer(); self._t4D.setInterval(100); self._t4D.connect("timeout()", self._tick4D)
         self._uiTimer = qt.QTimer(); self._uiTimer.setInterval(200); self._uiTimer.connect("timeout()", self._uiTick)
-        self._buildToolbar()
+        self._buildToolbar(); self._buildImmerse()

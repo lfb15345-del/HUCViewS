@@ -13,7 +13,7 @@ class MouseMixin:
         lm = slicer.app.layoutManager()
         it = self._view().interactor()
         reg = getattr(slicer, "_cvMouse", None)
-        if reg and reg.get("it") is it and reg.get("v") == 4: return
+        if reg and reg.get("it") is it and reg.get("v") == 6: return
         if reg:
             for i, t in reg.get("tags", []):
                 try: i.RemoveObserver(t)
@@ -27,6 +27,8 @@ class MouseMixin:
                 except Exception: import traceback; traceback.print_exc()
             tags.append((itr, itr.AddObserver(ev, cb, 2.0)))
         add(it, E.LeftButtonPressEvent, "_mPress", "L"); add(it, E.RightButtonPressEvent, "_mPress", "R")
+        # 2 回目の押し（ダブルクリック）は、今の VTK では「押した」ではなく別の信号で届く（受けないと、ダブルクリックが効かない）
+        add(it, E.LeftButtonDoubleClickEvent, "_mPress", "L"); add(it, E.RightButtonDoubleClickEvent, "_mPress", "R")
         add(it, E.LeftButtonReleaseEvent, "_mRelease", "L"); add(it, E.RightButtonReleaseEvent, "_mRelease", "R")
         add(it, E.MouseMoveEvent, "_mMove")
         add(it, E.MiddleButtonPressEvent, "_mMid", True); add(it, E.MiddleButtonReleaseEvent, "_mMid", False)
@@ -36,14 +38,16 @@ class MouseMixin:
             except Exception: continue
             add(sit, E.RightButtonPressEvent, "_sPress", nm); add(sit, E.MouseMoveEvent, "_sMove"); add(sit, E.RightButtonReleaseEvent, "_sRelease")
             add(sit, E.MouseWheelForwardEvent, "_sWheel", nm, +1); add(sit, E.MouseWheelBackwardEvent, "_sWheel", nm, -1)
-            add(sit, E.LeftButtonPressEvent, "_dbl", nm)
+            add(sit, E.LeftButtonPressEvent, "_dbl", nm); add(sit, E.LeftButtonDoubleClickEvent, "_dbl", nm); add(sit, E.RightButtonDoubleClickEvent, "_sPress", nm)
             add(sit, E.KeyPressEvent, "_sKey", nm)
             add(sit, E.KeyPressEvent, "_delKey", nm)
-        add(it, E.LeftButtonPressEvent, "_dbl", "3D")
-        add(it, E.KeyPressEvent, "_delKey", "3D")
-        slicer._cvMouse = dict(it=it, tags=tags, v=4)
+        add(it, E.LeftButtonPressEvent, "_dbl", "3D"); add(it, E.LeftButtonDoubleClickEvent, "_dbl", "3D")
+        add(it, E.KeyPressEvent, "_delKey", "3D"); add(it, E.KeyPressEvent, "_imKey")
+        slicer._cvMouse = dict(it=it, tags=tags, v=6)
 
     def _mMid(self, it, down):
+        if getattr(self, "_fly", None) is not None: self._mAbort(it); return
+        self._mvStop(settle=False)
         if down: self._vrFast(True)
         else: self._vrSettle()
 
@@ -81,6 +85,8 @@ class MouseMixin:
     def _mPress(self, it, b):
         if not self._mine(): return
         if not hasattr(self, "_btn"): self._btn = {"L": False, "R": False}; self._wl = None
+        if getattr(self, "_fly", None) is not None: self.flyLook(0.0, 0.0) if b == "L" and it.GetRepeatCount() > 0 else self._flyPress(it, b); self._mAbort(it); return      # 血管・心臓の中: 左 = 見回す（2 回押し = 前を向く）、右 = 進む・戻る
+        self._mvStop(settle=False); self._hist = []
         if b == "L" and getattr(self, "paintOn", False) and not it.GetShiftKey():   # パッチを塗る（面の上を押した時だけ。何もない所はいつもの回転）
             try:
                 if self._paintPress(it): self._mAbort(it); return
@@ -91,10 +97,15 @@ class MouseMixin:
         mode = getattr(self, "rmode", "zoom")
         inter = slicer.app.applicationLogic().GetInteractionNode()
         placing = inter.GetCurrentInteractionMode() == inter.Place
+        if b == "L" and not placing and not self._btn["R"]:
+            try: self._pivot()
+            except Exception as e: print("pivot:", e)
         if b == "R" and mode == "window" and not (getattr(self, "vrOn", False) or getattr(self, "on4D", False)):
             self._flash("ウィンドウは VR か断面で使えます"); mode = "zoom"          # 面の表示にはウィンドウが無い → いつもの拡大
         if b == "R" and mode == "cut" and self.cutAxis is None and not placing:
             self.setCut("VIEW", 0.0); self._syncCutUI()                          # まだ切っていなければ「正面から」で切り始める
+        if b == "R" and not self._btn["L"] and mode == "window" and not placing and it.GetRepeatCount() > 0:      # 右ドラッグが「ウィンドウ」の時: 右のダブルクリック = 最初の値に戻す
+            self._rdrag = ("back", (0, 0), None, None, 0.0); self._mAbort(it); self._backWin("3d"); return
         if b == "R" and not self._btn["L"] and mode != "zoom" and not placing:          # 右ドラッグの機能（ボタンで切替）
             cam = self._camera()
             self._rdrag = (mode, it.GetEventPosition(), (cam.GetFocalPoint(), cam.GetPosition()), self._winGet(), getattr(self, "cutFrac", 0.5))
@@ -107,16 +118,24 @@ class MouseMixin:
         if not self._mine(): return
         if not hasattr(self, "_btn"): self._btn = {"L": False, "R": False}; self._wl = None
         self._btn[b] = False
+        if getattr(self, "_flyDrag", None) is not None:
+            self._flyDrag = None; self._mAbort(it)
+            if getattr(self, "_mv", None) is None: self._vrSettle()
+            return
         if b == "L" and getattr(self, "_painting", False):
             self._paintRelease(); self._mAbort(it); return
         if b == "R" and getattr(self, "_rdrag", None) is not None:
             self._rdrag = None; self._mAbort(it); self._vrSettle(); return
-        if not (self._btn["L"] or self._btn["R"]): self._vrSettle()
+        if not (self._btn["L"] or self._btn["R"]) and not (b == "L" and self._wl is None and self._fling()): self._vrSettle()
         if self._wl is not None:
             if not (self._btn["L"] or self._btn["R"]): self._wl = None
             if b == "R": self._mAbort(it)
 
     def _mMove(self, it):
+        if getattr(self, "_im", None) is not None:
+            try: slicer.modules.cardiacview.widgetRepresentation().self()._immPoke()
+            except Exception: pass
+        if getattr(self, "_flyDrag", None) is not None: self._flyMove(it); self._mAbort(it); return
         if getattr(self, "_painting", False) and self._mine():
             try: self._paintMove(it)
             except Exception:
@@ -138,6 +157,7 @@ class MouseMixin:
                     sl.blockSignals(True); sl.value = f * 100; sl.blockSignals(False)
                 except Exception: pass
             self._view().scheduleRender(); self._mAbort(it); return
+        if getattr(self, "_wl", None) is None and getattr(self, "_btn", {}).get("L") and not self._btn["R"]: self._histAdd()
         if getattr(self, "_wl", None) is None or not self._mine(): return
         (x0, y0), win0 = self._wl; x, y = it.GetEventPosition()
         if win0 is not None: self._winSet(win0, x - x0, y - y0)
@@ -167,7 +187,12 @@ class MouseMixin:
         self._sdrag = dict(nm=nm, mode=mode, p0=it.GetEventPosition(), last=it.GetEventPosition(), wl=wl, dn=dn,
                            M0=slicer.util.arrayFromVTKMatrix(sn.GetSliceToRAS()), X0=slicer.util.arrayFromVTKMatrix(sn.GetXYToRAS()),
                            off0=sn.GetSliceOffset(), isCut=isCut)
+        if mode == "window" and it.GetRepeatCount() > 0: self._sdrag["mode"] = "back"; self._backWin(nm)          # 右のダブルクリック = 最初の値に戻す
         self._mAbort(it)
+
+    def _backWin(self, view):
+        try: slicer.modules.cardiacview.widgetRepresentation().self()._wlReset(view)
+        except Exception: self.resetWindow(view)
 
     def _sMove(self, it):
         d = getattr(self, "_sdrag", None)
@@ -243,6 +268,7 @@ class MouseMixin:
         if not self._mine() or it.GetRepeatCount() < 1: return
         inter = slicer.app.applicationLogic().GetInteractionNode()
         if inter.GetCurrentInteractionMode() == inter.Place: return
+        if nm == "3D" and getattr(self, "layoutKind", "3d") == "3d" and getattr(self, "_maxPrev", None) is None: self.focusAt(*it.GetEventPosition()); self._mAbort(it); return      # 3D だけの時: そこへ寄る
         qt.QTimer.singleShot(0, lambda: self._toggleMaximize(nm)); self._mAbort(it)
 
     def _sWheel(self, it, nm, d):
@@ -257,6 +283,8 @@ class MouseMixin:
 
     def _mWheel(self, it, d):
         if not self._mine(): return
+        if getattr(self, "_fly", None) is not None: self.flyBy(d * (16.0 if it.GetShiftKey() else 4.0)); self._mAbort(it); return
+        if (it.GetControlKey() or self.cutAxis is None) and self._smoothOn(): self._wheelZoom(it.GetEventPosition(), d); self._mAbort(it); return
         self._vrFast(True); self._vrSettle()
         if it.GetControlKey() or self.cutAxis is None: return
         step = 5.0 if it.GetShiftKey() else 1.0                       # ホイール 1 目盛 = 1mm、Shift で 5mm

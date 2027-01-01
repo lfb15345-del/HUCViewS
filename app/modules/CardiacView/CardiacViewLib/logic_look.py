@@ -30,6 +30,7 @@ class LookMixin:
             pn = dn.GetVolumePropertyNode(); vp = pn.GetVolumeProperty() if pn is not None else None
             if vp is None: continue
             vp.ShadeOn(); vp.SetAmbient(s["vamb"]); vp.SetDiffuse(s["vdif"]); vp.SetSpecular(s["vspec"])
+            if dn is getattr(self, "vrDisplay", None): self._vrShader(dn)                # 光の影つきの描き方は、今の光の向き・強さを使う
 
     def setShading(self, level, measure=True):
         """陰影: なし／ふつう／強め。面 = 環境光遮蔽の強さと光の向きのコントラスト、VR = 光の回り込み。重すぎる PC は 1 段下げる"""
@@ -39,7 +40,10 @@ class LookMixin:
         self.studioLighting(self._bg(), ssao=True); self._applyVRShade()
         msg = ""
         if measure and self.shadeLevel != "なし":
+            cine = getattr(self, "vrOn", False) and getattr(self, "_vrCineOn", False)
+            if cine: self._vrFast(True)                                            # 光の影つきの VR は、止まった時にわざと時間をかける → 動かしている間の速さで決める
             ms = self._frameMs(4)
+            if cine: self._vrFast(False)
             if ms > 2.5 * self.PERF_TARGET_MS:                                 # 1 コマ 75 ms を超える（13 fps 未満）→ 1 段下げる
                 down = {"強め": "ふつう", "ふつう": "なし"}[self.shadeLevel]
                 self.shadeLevel = down; self.studioLighting(self._bg(), ssao=True); self._applyVRShade()
@@ -135,13 +139,15 @@ class LookMixin:
         lo, hi = self.bounds; return float(np.linalg.norm(hi - lo) / 2)
 
     def _visibleBounds(self):
+        P = self._vrShownPts()                                               # VR を出している時は、VR に出ている臓器の範囲
+        if P is not None: return P.min(0) - 2.0, P.max(0) + 2.0
         B = [n.GetPolyData().GetBounds() for name, n in self.layerModels.items()
              if n and n.GetPolyData() and n.GetPolyData().GetNumberOfPoints() and self.visible.get(name, True) and name != "胸骨ワイヤー"]
         if not B: return self.bounds
         A = np.array(B); return (A[:, 0::2].min(0), A[:, 1::2].max(0))
 
     def setView(self, key, fov=30):
-        self.flying = False
+        self.flying = False; self._mvStop()                 # 視点が動いている途中で場面を変えても、止まった時の画質に戻る（前は、粗いまま残った）
         vb = self._visibleBounds()
         if vb is None: return
         lo, hi = vb; c = (lo + hi) / 2; D = float(np.max(hi - lo)) / 2 / math.tan(math.radians(fov / 2)) * 1.12

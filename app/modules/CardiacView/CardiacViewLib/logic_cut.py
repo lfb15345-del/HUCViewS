@@ -90,7 +90,8 @@ class _Inset:
             q = vtk.vtkPolyData(); q.DeepCopy(nm.GetOutput())                      # 法線は部屋ごとに（まとめてから付けると継ぎ目が黒い線になる）
             if not q.GetNumberOfPoints(): continue
             col = vtk.vtkUnsignedCharArray(); col.SetNumberOfComponents(3); col.SetName("rgb"); col.SetNumberOfTuples(q.GetNumberOfPoints())
-            for i in range(3): col.FillComponent(i, c[i])
+            g_ = sum(c) / 3.0
+            for i in range(3): col.FillComponent(i, int(0.62 * c[i] + 0.38 * g_ * 0.9))                # 小さい図は控えめな色で
             q.GetPointData().SetScalars(col); out.append(q)
         if len(cache) > 40: cache.clear()
         cache[key] = out
@@ -133,11 +134,12 @@ class _Inset:
         for a in (self.planeA, self.frame, self.cutLine): a.SetVisibility(False)
         self.view.scheduleRender()
 
-    def setViewDir(self, dop):
+    def setViewDir(self, dop, at=None):
         """今の 3D 画面の視線の向き（カメラ → 焦点）を矢印で示す（全体図の外から中心へ）"""
         if self.pd is None: return
         d = np.array(dop, float); d /= np.linalg.norm(d) + 1e-12
         start = self.center - d * float(np.max(self.half)) * 1.05; L = float(np.max(self.half)) * 0.42
+        if at is not None and getattr(self, "_in", False): L *= 0.8; start = np.asarray(at, float) - d * L * 0.5
         x = d; y = np.cross(x, [0, 0, 1.0])
         if np.linalg.norm(y) < 1e-3: y = np.cross(x, [0, 1.0, 0])
         y /= np.linalg.norm(y); z = np.cross(x, y)
@@ -146,13 +148,17 @@ class _Inset:
             m.SetElement(r, 0, x[r] * L); m.SetElement(r, 1, y[r] * L); m.SetElement(r, 2, z[r] * L); m.SetElement(r, 3, start[r])
         self.arrowTf.SetMatrix(m); self.arrow.SetVisibility(True); self.view.scheduleRender()
 
+    def inside(self, on):
+        """中に入っている間: 体を透かして、今いる所と向きを矢印で示す"""
+        self._in = bool(on); p = self.body.GetProperty(); p.SetOpacity(0.35 if on else 1.0); self.view.scheduleRender()
+
     def followCamera(self, camNode):
         cam = camNode.GetCamera(); self._camObj = cam
         if self._camTag is not None:
             try: cam.RemoveObserver(self._camTag)
             except Exception: pass
         def upd(c=None, e=None):
-            fp = np.array(cam.GetFocalPoint()); pos = np.array(cam.GetPosition()); self.setViewDir(fp - pos)
+            fp = np.array(cam.GetFocalPoint()); pos = np.array(cam.GetPosition()); self.setViewDir(fp - pos, pos)
         self._camTag = cam.AddObserver(vtk.vtkCommand.ModifiedEvent, upd); upd()
 
 
@@ -193,7 +199,7 @@ class CutMixin:
         for n in slicer.util.getNodesByClass("vtkMRMLModelNode"):             # ほかの画面の面（大動脈サイジング・研究・読み込んだ面）も、見えていれば一緒に切る
             if n in lay: continue
             d = n.GetDisplayNode(); nm = n.GetName()
-            if d is None or nm == "CV 心筋断面" or nm.endswith("Volume Slice"): continue
+            if d is None or nm in CAP_NODES or nm.endswith("Volume Slice"): continue
             if enable:
                 if d.GetVisibility():
                     d.SetAndObserveClipNodeID(clip.GetID()); d.SetClipping(True); d.SetAttribute("CV.clipOther", "1")
@@ -252,7 +258,7 @@ class CutMixin:
         self._view().scheduleRender()
 
     INSET_SKIP = ("CV 軟部組織", "CV 骨", "CV 胸骨ワイヤー")
-    INSET_SKIP2 = ("CV 心筋", "CV 心筋断面", "CV 石灰化")
+    INSET_SKIP2 = ("CV 心筋", "CV 石灰化", "CV 大動脈壁", "CV 大動脈血栓") + CAP_NODES
 
     def updateInset(self):
         """左下の全体図を作り直す（モデルを作った後に呼ぶ）"""
@@ -326,6 +332,17 @@ class CutMixin:
             self.setCut("VIEW", getattr(self, "cutFrac", 0.5))
         elif self.cutAxis is not None:
             self.updateMyoCap()   # 断面の陰影をカメラの向きに合わせ直す
+
+    def _refrac(self):
+        """切る範囲（見えている物の範囲）が変わった時: 切断面は動かさずに、位置（0〜1）の方を合わせ直す。戻り値は位置 / None"""
+        if getattr(self, "cutAxis", None) is None or getattr(self, "cutPlane", None) is None or not slicer.mrmlScene.IsNodePresent(self.cutPlane): return None
+        vb = self._visibleBounds()
+        if vb is None: return None
+        lo, hi = vb; c = [0.0] * 3; n = [0.0] * 3; self.cutPlane.GetCenter(c); self.cutPlane.GetNormal(n); c, n = np.array(c), np.array(n)
+        if self.cutAxis in ("VIEW", "LOCK"):
+            p = np.array([[x, y, z] for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])]) @ n; f = (p.max() - c @ n) / max(p.max() - p.min(), 1e-6)
+        else: a = self.cutAxis; f = (c[a] - lo[a]) / max(hi[a] - lo[a], 1e-6)
+        self.cutFrac = float(np.clip(f, 0, 1)); return self.cutFrac
 
     def nudgeCut(self, mm):
         if self.cutAxis is None or self.bounds is None: return None

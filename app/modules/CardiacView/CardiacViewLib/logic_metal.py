@@ -60,7 +60,7 @@ class MetalMixin:
         sp = np.array(work.GetSpacing(), float)[::-1]                        # (z, y, x)
         box = self._bbox(st, int(np.ceil(10.0 / sp.min())))
         nearW = np.zeros(st.shape, bool)
-        nearW[box] = ndimage.distance_transform_edt(~st[box], sampling=sp) <= 8.0
+        nearW[box] = _withinMM(st[box], 8.0, sp)
         cut = self._srcSub(work, nearW)
         if cut is None: return None
         src, sub, nearS, (i0, j0, k0), sc, off = cut
@@ -85,7 +85,7 @@ class MetalMixin:
         """骨の面。胸骨ワイヤー（金属）は骨から抜いて、人工物（銀）の面に入れる（骨の中に埋もれて見えなくなるため）"""
         from scipy import ndimage
         # AI の骨ラベルは 3mm 格子でカクカク → 形は CT 値（≥200HU）で取り、ラベルは「どこが骨か」の目印にだけ使う
-        near = ndimage.distance_transform_edt(~boneMask, sampling=spacing) <= 3.0
+        near = _withinMM(boneMask, 3.0, spacing)
         bm = (arr >= 200) & near
         if body is not None: bm &= body
         if segNode is not None:
@@ -169,9 +169,9 @@ class MetalMixin:
                 if old: slicer.mrmlScene.RemoveNode(old)
                 model = self._withWires(None); self._styleImplant(model); self.layerModels["人工物"] = model; self.visible["人工物"] = True
             return
-        near = ndimage.distance_transform_edt(~vv, sampling=spacing) <= 6.0
+        near = _withinMM(vv, 6.0, spacing)
         if boneMask is not None and boneMask.any():
-            near &= ~(ndimage.distance_transform_edt(~boneMask, sampling=spacing) <= 2.0)
+            near &= ~_withinMM(boneMask, 2.0, spacing)
         try:                                                                 # 心腔・大血管の内側（縁から 2 mm より内）は造影剤のむら（右心系への流入など）なので石灰化にしない
             hc = self._findChambers()
             inner = self._segmentMaskArray(hc, work, ("ventricle", "atrium", "pulmonary artery")) if hc is not None else None

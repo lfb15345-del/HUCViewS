@@ -212,8 +212,9 @@ class FourDMixin:
             for k, n in self.layerModels.items():
                 d = n.GetDisplayNode() if n else None
                 if d is not None: d.SetVisibility(k in self.STATIC_4D and bool(self.visible.get(k, False)))
-            cap = slicer.mrmlScene.GetFirstNodeByName("CV 心筋断面")
-            if cap and cap.GetDisplayNode(): cap.GetDisplayNode().SetVisibility(False)
+            for nm in CAP_NODES:
+                cap = slicer.mrmlScene.GetFirstNodeByName(nm)
+                if cap and cap.GetDisplayNode(): cap.GetDisplayNode().SetVisibility(False)
             for nm in ("Red", "Yellow", "Green"):
                 w = lm.sliceWidget(nm)
                 if w is None: continue

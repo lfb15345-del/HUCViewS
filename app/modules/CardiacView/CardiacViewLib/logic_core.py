@@ -26,7 +26,7 @@ class CoreMixin:
     def _folder(self):
         sh = slicer.mrmlScene.GetSubjectHierarchyNode()
         if self.folderItem is None or not sh.GetItemName(self.folderItem):
-            self.folderItem = sh.CreateFolderItem(sh.GetSceneItemID(), "CardiacView")
+            self.folderItem = sh.GetItemChildWithName(sh.GetSceneItemID(), "CardiacView") or sh.CreateFolderItem(sh.GetSceneItemID(), "CardiacView")      # 開き直した症例では、前の入れ物を使う（前は、保存と開き直しのたびに空の入れ物が増えた）
         return self.folderItem
 
     def _put(self, node):
@@ -100,12 +100,11 @@ class CoreMixin:
                     if mk is None: continue
                     gmask[gname] = mk; labmap[(labmap == 0) & mk] = gi
                 if (labmap > 0).any():
-                    dist, ind = ndimage.distance_transform_edt(labmap == 0, return_indices=True)
-                    near = labmap[tuple(ind)]
-                    rim = (binary > 0) & (labmap == 0) & (dist * spacing <= 2.5)
+                    near = _nearestLabel(labmap, 2.5 / spacing + 1e-9)                       # 2.5 mm 以内だけを同時に計算（版 28。前は CT 全体の距離を計算していた。結果は同じ）
+                    rim = (binary > 0) & (near > 0)
                     for gi, (gname, keys, col) in enumerate(common.VESSEL_GROUPS, start=1):
                         if gname in gmask: gmask[gname] = gmask[gname] | (rim & (near == gi))
-                    del dist, ind, near
+                    del near
                 remaining = binary.copy()
                 for gname, keys, col in common.VESSEL_GROUPS:
                     mask = gmask.get(gname)
@@ -149,6 +148,11 @@ class CoreMixin:
                     status("レイヤー「心筋」を生成中…")
                     self.buildMyocardium()
                 except Exception as e: fail("心筋", e)
+        if segNode is not None:
+            try:
+                status("レイヤー「大動脈の壁・血栓」を生成中…")
+                self.buildAorta(status)
+            except Exception as e: fail("大動脈の壁", e)
         self._updateBounds()
         self.studioLighting(self._bg(), ssao=True)   # 環境光遮蔽で奥行きを出す（GPU 負荷は小さい）。背景は選んだ色のまま
         self.setView("A", 30)
@@ -172,7 +176,7 @@ class CoreMixin:
             except Exception: pass
             self._view().scheduleRender()
             return
-        if name == "心筋":
+        if name in ("心筋", "大動脈の壁・血栓") or name in self.AORTA_LAYERS:
             self.updateMyoCap()
 
     def setLayerOpacity(self, name, op):
@@ -181,7 +185,7 @@ class CoreMixin:
             if n and n.GetDisplayNode(): n.GetDisplayNode().SetOpacity(op)
 
     def applyPalette(self, name, rebuildVR=True):
-        """色合いを変える: 今ある面の色・光沢、壁の色表、心筋の切り口、VR の色（VR を出していれば作り直す）"""
+        """色合いを変える: 今ある面の色・光沢、壁の色表、心筋の切り口（VR の色は別。logic_vrbake の setVRColor）。rebuildVR は前の版の名残（使わない）"""
         p = _setPalette(name)
         cmap = {"血管:大動脈系": p["aorta"], "血管:体静脈": p["sysvein"], "血管:肺静脈": p["pv"], "血管:心臓": p["heart"], "血管:肺動脈ほか": p["pa"],
                 "骨": p["bone"], "石灰化": p["calc"], "心筋": p["myo"]}
@@ -196,6 +200,8 @@ class CoreMixin:
             if pt.GetAttribute("CV.vrTint"): pt.SetAttribute("CV.vrTint", ",".join(f"{x:.2f}" for x in PATCH_COLOR))
         try: self._colorChambersLR(p)
         except Exception as e: print("chambers LR:", e)
+        try: self._styleAorta(); self.updateAortaCaps()
+        except Exception as e: print("aorta style:", e)
         w_ = self.layerModels.get("心臓壁")
         if w_ is not None and w_.GetDisplayNode(): d = w_.GetDisplayNode(); d.SetSpecular(p["spec"]); d.SetPower(p["power"]); d.SetAmbient(self._shade().get("samb", p["amb"])); d.SetDiffuse(p["dif"])
         ct = slicer.mrmlScene.GetFirstNodeByName("CV EpiEndo")
@@ -206,23 +212,6 @@ class CoreMixin:
                 ct.SetColor(tt, f"c{tt}", c[0], c[1], c[2], 1.0)
         cap = slicer.mrmlScene.GetFirstNodeByName("CV 心筋断面")
         if cap is not None and cap.GetDisplayNode(): cap.GetDisplayNode().SetColor(*common.MYO_CUT_COLOR)
-        self.VR_GROUPS = [(g[0], g[1], c, g[3]) for g, c in zip(type(self).VR_GROUPS, p["vr"])]; self.VR_NEUTRAL = p["vrN"]; self.VR_PALE = p.get("vrPale"); self.VR_SEPTUM = p.get("vrSeptum")
-        if rebuildVR and getattr(self, "vrOn", False) and getattr(self, "vrDisplay", None) is not None:
-            try:
-                self.vrDisplay.SetVisibility(False); self.vrDisplay = None; self.showVR(True, getattr(self, "vrMode", None))
-            except Exception as e:                                            # 前は print だけで、VR も面も映らない画面になった → 面の表示に戻して知らせる
-                import traceback; traceback.print_exc()
-                try: self.showVR(False)
-                except Exception as e2: print("palette VR → 面:", e2)
-                try:
-                    w = slicer.modules.cardiacview.widgetRepresentation().self()
-                    if w.logic is self:
-                        for b in (w.vrTissueButton, w.vrBloodButton): b.blockSignals(True); b.setChecked(False); b.blockSignals(False)
-                        w._status(f"色合いは変えましたが、VR を作り直せませんでした（{e}）。面の表示に戻しました")
-                except Exception as e2: print("palette VR → 画面:", e2)
-        else:
-            if getattr(self, "vrDisplay", None) is not None and not getattr(self, "vrOn", False):
-                self.vrDisplay = None                                         # 次に VR を出す時に新しい色で作る
         try: self._view().scheduleRender()
         except Exception: pass
 
