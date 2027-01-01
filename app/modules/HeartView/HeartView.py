@@ -161,6 +161,68 @@ def _safe(s, n=40):
     return s[:n].rstrip("_. ") or "x"
 
 
+# ---------------------------------------------------------------- 大動脈サイジングの作業（中身は AortaSizingLib/logic_store.py）
+def _aortaLogic():
+    """今の症例で大動脈サイジングを使っていれば、その計算の部品。使っていなければ None（ここで新しく作らない）"""
+    try:
+        r = getattr(slicer, "_saLogic", None); L = r() if r is not None else None
+        return L if L is not None and hasattr(L, "storeWork") and L.P is not None and L.vol is not None and slicer.mrmlScene.IsNodePresent(L.vol) else None
+    except Exception: return None
+
+
+def _aortaSig():
+    """大動脈サイジングの作業のしるし（無い・自動のまま = None）。今使っている CT は今の状態から、ほかの CT・まだ開いていない時は、症例の中の記録から"""
+    L = _aortaLogic(); mine = L._storeFind() if L is not None else None
+    sig = [n.GetAttribute("SA.sig") for n in slicer.util.getNodesByClass("vtkMRMLTextNode") if n is not mine and n.GetAttribute("SA.sig") and not n.GetAttribute("SA.bad")]
+    if L is not None: sig.append(L.workSig())
+    return tuple(sorted(s for s in sig if s)) or None
+
+
+# 大動脈サイジングの画面の部品の名前（種類ごと）。CT・面などは、名前が全部同じ物だけ（先生の CT の名前が「TEVAR …」などでも、部品と間違えて外さない）
+SA_PARTS = {"vtkMRMLModelNode": ("SA 血管", "SA 長さ（線）", "TEVAR 真腔", "TEVAR 偽腔", "TEVAR 術後（金属）", "TEVAR 術後（範囲）", "TEVAR 計画（布）", "TEVAR 計画（ステント）"),
+            "vtkMRMLScalarVolumeNode": ("SA stretched Aorta", "SA stretched Aorta-R iliac", "SA stretched Aorta-L iliac", "SA stretched post"),
+            "vtkMRMLTableNode": ("SA 径の推移",), "vtkMRMLPlotChartNode": ("SA 径グラフ",)}
+
+
+def _isAortaPart(n):
+    """大動脈サイジングの画面の部品（今の位置の点・伸ばした画像・グラフなど。使う時に作り直す物）か。作業の記録・手動計測・中心線は違う"""
+    nm = n.GetName() or ""
+    if n.IsA("vtkMRMLMarkupsNode"):
+        if n.GetAttribute("SA.measure") or n.GetAttribute("CV.measure") or nm.startswith("SA 中心線"): return False
+        return nm.startswith(("SA ", "TEVAR エントリー（")) or (nm in ("Dmax", "Dmin") and n.IsA("vtkMRMLMarkupsLineNode"))
+    if n.IsA("vtkMRMLPlotSeriesNode"): return bool(n.GetAttribute("SA"))
+    return any(nm in names and n.IsA(c) for c, names in SA_PARTS.items())
+
+
+def _aortaViewNodes(): return [n for c in ("vtkMRMLMarkupsNode", "vtkMRMLPlotSeriesNode") + tuple(SA_PARTS) for n in slicer.util.getNodesByClass(c) if _isAortaPart(n)]
+
+
+def _skipOnSave():
+    """保存の間だけ、大動脈サイジングの画面の部品をファイルに入れないようにする（開く時に捨てる物。前は伸ばした画像などで 1 症例 100 MB ほど大きくなっていた）。→ 元に戻す関数"""
+    off = []
+    try:
+        for n in _aortaViewNodes():
+            part = [n] + ([n.GetNthDisplayNode(i) for i in range(n.GetNumberOfDisplayNodes())] if n.IsA("vtkMRMLDisplayableNode") else []) + ([n.GetNthStorageNode(i) for i in range(n.GetNumberOfStorageNodes())] if n.IsA("vtkMRMLStorableNode") else [])
+            for p in part:
+                if p is not None and p.GetSaveWithScene(): p.SetSaveWithScene(False); off.append(p)
+    except Exception as e: print("[HeartView] 大動脈サイジングの部品を外す:", e)
+    def back():
+        for p in off: p.SetSaveWithScene(True)
+    return back
+
+
+def _dropAortaView():
+    """症例を開いた時: 大動脈サイジングの画面の部品（今の位置の点・伸ばした画像・グラフなど。使う時に作り直す物）を片付ける。
+    前は残っていて、心臓の画面に線や点が出たままだった。作業の記録は消さない。手動計測と中心線は、大動脈サイジングを開くまで隠す"""
+    k = 0
+    try:
+        for n in _aortaViewNodes(): slicer.mrmlScene.RemoveNode(n); k += 1
+        for n in slicer.util.getNodesByClass("vtkMRMLMarkupsNode"):
+            if (n.GetAttribute("SA.measure") or (n.GetName() or "").startswith("SA 中心線")) and n.GetDisplayNode() is not None: n.GetDisplayNode().SetVisibility(False)
+    except Exception as e: print("[HeartView] 大動脈サイジングの片付け:", e)
+    return k
+
+
 def workSignature():
     """使う人が足したもの（計測・中心線・パッチ）のしるし。保存した時・開いた時のしるしと違えば「保存していない変更がある」。
     切断面や見る向きなどの「見方」は入れない（見ただけで「変更あり」にしない）"""
@@ -168,6 +230,7 @@ def workSignature():
     try:
         for n in slicer.util.getNodesByClass("vtkMRMLMarkupsNode"):
             if n.IsA("vtkMRMLMarkupsPlaneNode") or n.IsA("vtkMRMLMarkupsROINode") or (n.GetName() or "").startswith("cv_"): continue
+            if _isAortaPart(n) or (n.GetName() or "").startswith("SA 中心線"): continue   # 大動脈サイジングの画面の部品（前は、開いて見ただけで「変更あり」になった）。作業の分は下で足す
             k = n.GetNumberOfControlPoints()
             if k == 0: continue
             pts = []
@@ -177,6 +240,8 @@ def workSignature():
         for n in slicer.util.getNodesByClass("vtkMRMLModelNode"):
             if (n.GetName() or "") == "CV パッチ":
                 pd = n.GetPolyData(); sig.append(("patch", (pd.GetNumberOfPoints(), pd.GetNumberOfCells()) if pd is not None else (0, 0)))
+        a = _aortaSig()
+        if a: sig.append(("aorta", a))
     except Exception as e: print("[HeartView] workSignature:", e)
     return tuple(sorted(sig, key=repr))
 
@@ -1234,11 +1299,16 @@ class HeartViewLogic(ScriptedLoadableModuleLogic):
     def _saveTo(self, path):
         """シーンを症例のファイルに保存する。失敗は例外で知らせる（slicer.util.saveScene は失敗しても例外を出さず False を返すので、
         前は保存できなくても「保存しました」と出ていた）。先に別の名前で書いてから入れ替える（上書きの途中で失敗しても、前のファイルを壊さない）"""
+        L = _aortaLogic(); miss = None
+        if L is not None:                                                    # 大動脈サイジングの作業（中心線・印・計測・計画）も、症例の中に書く
+            try: L.storeWork()
+            except Exception as e: import traceback; traceback.print_exc(); miss = str(e)[:200]
         cleanSceneText()
         tmp = (path[:-4] if path.lower().endswith(".mrb") else path) + ".saving.mrb"
-        ok = False
+        ok = False; back = _skipOnSave()
         try: ok = bool(slicer.util.saveScene(tmp))
         except Exception as e: print("[HeartView] saveScene:", e)
+        finally: back()
         if not ok or not os.path.exists(tmp) or os.path.getsize(tmp) < 1024:
             try:
                 if os.path.exists(tmp): os.remove(tmp)
@@ -1249,7 +1319,8 @@ class HeartViewLogic(ScriptedLoadableModuleLogic):
             alt = (path[:-4] if path.lower().endswith(".mrb") else path) + time.strftime("_%H%M%S") + ".mrb"
             print(f"[HeartView] {os.path.basename(path)} を入れ替えられません（{e}）。別の名前で保存します: {os.path.basename(alt)}")
             os.replace(tmp, alt); path = alt
-        self.casePath = path; self.savedSig = workSignature()
+        self.casePath = path; self.savedSig = workSignature() if miss is None else None
+        if miss is not None: slicer.util.warningDisplay(f"症例は保存しましたが、大動脈サイジングの作業（印・中心線・計画）は書けませんでした。\n{miss}", windowTitle=APP_TITLE)
         return path
 
     def openCase(self, path):
@@ -1269,7 +1340,7 @@ class HeartViewLogic(ScriptedLoadableModuleLogic):
             except Exception as e2: print("[HeartView] 片付け:", e2)
             raise RuntimeError(f"このファイルは読み込めませんでした（壊れているか、症例のファイルではありません）: {os.path.basename(path)}") from e
         self.resetCardiacView(cv)
-        cv.logic.adoptScene()
+        cv.logic.adoptScene(); _dropAortaView()
         if cv.logic.sourceVolume is not None: cv.volumeSelector.setCurrentNode(cv.logic.sourceVolume)
         try:                                                                   # 開いた症例の点検（元の CT・AI ラベルが結び付いているか）。足りなければ画面に出す
             issues = cv.logic.checkCase()

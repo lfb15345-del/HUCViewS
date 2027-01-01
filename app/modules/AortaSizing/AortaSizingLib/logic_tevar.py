@@ -21,7 +21,7 @@ class TevarPlanMixin:
         sp = p["s"] if p else ((l["s"] + 10.0) if l else float(self.curS))
         sd = d["s"] if d else sp + 150.0
         sd = min(max(sd, sp + 20.0), self.length - 1.0); sp = min(sp, max(sd - 20.0, 0.0))   # 経路の終わりの近くでも 近位端 < 遠位端（前は逆になることがあった）
-        self.plan = dict(path=self.path, p=float(sp), d=float(sd), os=self.OVERSIZE, dp=None, dd=None, on=True)
+        self.plan = dict(path=self.path, p=float(sp), d=float(sd), os=self.OVERSIZE, dp=None, dd=None, on=True); self._planAuto = dict(self.plan)     # 初期値のまま = 使う人の変更ではない
         return self.plan
 
     def _landD(self, s, path=None):

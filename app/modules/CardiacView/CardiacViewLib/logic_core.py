@@ -69,7 +69,10 @@ class CoreMixin:
         arr = slicer.util.arrayFromVolume(work)
         status("体の範囲を抽出中…")
         body = self._bodyMask(arr)
+        soft = next((sp for sp in specs if sp["name"] == "軟部組織"), None)
+        self._laterPlan(work, spacing, soft, boneMask is not None, body)       # 骨・軟部組織の面は、初めて出す時に作る（版 30）
         for sp in specs:
+            if sp is soft: continue
             status(f"レイヤー「{sp['name']}」を生成中…")
             binary = ((arr >= sp["lo"]) & (arr <= sp["hi"])).astype(np.uint8)
             if boneMask is not None: binary[boneMask] = 0
@@ -122,15 +125,12 @@ class CoreMixin:
                     model = self._surfaceFromBinary(remaining, work, gname, col, sp["smooth"])
                     model.GetDisplayNode().SetVisibility(sp["visible"]); self.layerModels[gname] = model; self.visible[gname] = sp["visible"]
                 continue
-            model = self._surfaceFromBinary(binary, work, sp["name"], sp["color"], sp["smooth"], step=2 if sp["name"] == "軟部組織" else 1)
+            model = self._surfaceFromBinary(binary, work, sp["name"], sp["color"], sp["smooth"])
             model.GetDisplayNode().SetVisibility(sp["visible"]); self.layerModels[sp["name"]] = model; self.visible[sp["name"]] = sp["visible"]
-            if sp["name"] == "軟部組織":
-                # 他の組織を覆い隠さないよう半透明・控えめな色に
-                d = model.GetDisplayNode(); d.SetOpacity(0.18); d.SetColor(0.80, 0.72, 0.66); d.SetSpecular(0.05)
         if boneMask is not None:
-            status("レイヤー「骨」・胸骨ワイヤーを生成中…")
-            try: self._buildBone(arr, work, spacing, segNode, boneMask, body)       # 前は、骨で失敗すると心臓壁・心筋まで全部が作られずに終わっていた
-            except Exception as e: fail("骨", e)
+            status("胸骨ワイヤーを探しています…")
+            try: self._buildWires(work, segNode)                                # 前は、ここで失敗すると心臓壁・心筋まで全部が作られずに終わっていた
+            except Exception as e: fail("胸骨ワイヤー", e)
         if segNode is not None:
             try:
                 status("人工物（人工弁・ステントなど）と石灰化を探しています…")
@@ -171,6 +171,7 @@ class CoreMixin:
             elif user and getattr(self, "vrOn", False): ex.add(k)             # 4D の途中でも、VR に戻った時に出す
             n = self.layerModels.get(k)
             if n and n.GetDisplayNode(): n.GetDisplayNode().SetVisibility(self._layerShown(k))
+        if vis: self._laterShow(self._namesFor(name))                                            # 骨・軟部組織は、初めて出す時にここで作る
         if d4:
             try: self._clipSync()
             except Exception: pass

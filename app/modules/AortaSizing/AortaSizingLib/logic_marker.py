@@ -107,9 +107,7 @@ class MarkerMixin:
         d.SetTextScale(2.6); d.SetGlyphScale(1.3); d.SetLineThickness(0.25); d.SetPointLabelsVisibility(False)
         try: d.SetPropertiesLabelVisibility(True); d.SetOccludedVisibility(True); d.SetOccludedOpacity(0.5)
         except Exception: pass
-        V = slicer.vtkMRMLMarkupsNode
-        for ev in (V.PointPositionDefinedEvent, V.PointModifiedEvent, V.PointRemovedEvent, V.PointEndInteractionEvent):
-            n.AddObserver(ev, lambda c, e, n=n: self._measChanged(n))
+        self._watchMeasure(n)
         self.measureNodes().append(n); self._activeMeasure = n
         self._hist = getattr(self, "_hist", []); self._hist.append(("measure", n))
         sel = slicer.app.applicationLogic().GetSelectionNode()
@@ -118,6 +116,15 @@ class MarkerMixin:
         inter.SetPlaceModePersistence(1 if kind in ("poly", "curve", "area") else 0)   # 多点は右クリック / Enter で終わり
         inter.SetCurrentInteractionMode(inter.Place)
         return n
+
+    def _watchMeasure(self, n):
+        V = slicer.vtkMRMLMarkupsNode
+        for ev in (V.PointPositionDefinedEvent, V.PointModifiedEvent, V.PointRemovedEvent, V.PointEndInteractionEvent):
+            n.AddObserver(ev, lambda c, e, n=n: self._measChanged(n))
+
+    def _measureViews(self, n):
+        """その計測を出す画面: ストレッチ像の上の計測は、別の座標なのでそこだけに出す"""
+        n.GetDisplayNode().SetViewNodeIDs({"Green": ["vtkMRMLSliceNodeGreen", "vtkMRMLSliceNodeOrange"]}.get(n.GetAttribute("SA.view"), ["vtkMRMLSliceNodeRed", "vtkMRMLSliceNodeYellow", "vtkMRMLViewNode1"]))
 
     def finishMeasure(self):
         inter = slicer.app.applicationLogic().GetInteractionNode()
@@ -137,8 +144,7 @@ class MarkerMixin:
             v = getattr(self, "_lastView", "Red") or "Red"
             n.SetAttribute("SA.view", v)
             if v == "Orange": v = "Green"; n.SetAttribute("SA.view", v)
-            ids = {"Green": ["vtkMRMLSliceNodeGreen", "vtkMRMLSliceNodeOrange"]}.get(v, ["vtkMRMLSliceNodeRed", "vtkMRMLSliceNodeYellow", "vtkMRMLViewNode1"])
-            n.GetDisplayNode().SetViewNodeIDs(ids)               # ストレッチ像の上の計測は、別の座標なのでそこだけに出す
+            self._measureViews(n)
             if v == "Red": n.SetAttribute("SA.s", f"{self.curS:.2f}"); n.SetAttribute("SA.rot", f"{self.rot:.1f}"); n.SetAttribute("SA.path", self.path or "")
         if n.GetAttribute("SA.measure") == "area":
             v = self.measureValue(n)
@@ -227,7 +233,7 @@ class MarkerMixin:
                 self.markers = [m for m in self.markers if m["name"] != name]
                 if prev is not None: self.markers.append(prev); self.markers.sort(key=lambda m: m["s"])
                 self._drawMarkers(); return f"「{name}」を戻しました"
-        n = (self.measureNodes() or [None])[-1]
+        n = ([m for m in self.measureNodes() if m.GetID() not in getattr(self, "_oldMeas", ())] or [None])[-1]   # 症例から戻した計測は、Ctrl+Z では消さない（一覧で選んで消す）
         if n is not None: self.deleteMeasure(n); return "計測を 1 つ戻しました"
         return "戻せるものがありません"
 

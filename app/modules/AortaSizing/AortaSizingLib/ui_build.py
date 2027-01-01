@@ -9,7 +9,9 @@ class WidgetBuildMixin:
     # ---------------------------------------------------------------- 画面
     def setup(self):
         ScriptedLoadableModuleWidget.setup(self)
-        self.logic = AortaSizingLogic(); L = self.logic
+        import weakref
+        self.logic = AortaSizingLogic(); L = self.logic; slicer._saLogic = weakref.ref(L)     # 入口が、症例を保存する時に作業を書かせる（HeartView._aortaLogic）
+        L.onUI = lambda: dict(tpl=self._tpl())                                # 症例に残す、画面の選び
         root = qt.QWidget(); root.setObjectName("saRoot"); root.setStyleSheet(STYLE)
         root.setAttribute(qt.Qt.WA_StyledBackground, True)
         _sc = qt.QScrollArea(); _sc.setWidgetResizable(True); _sc.setFrameShape(qt.QFrame.NoFrame); _sc.setWidget(root)   # パネルを狭くしても使える

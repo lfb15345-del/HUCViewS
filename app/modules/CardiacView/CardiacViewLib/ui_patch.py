@@ -117,7 +117,7 @@ class PatchUIMixin:
 
     def onVSD(self):
         # 心筋の切り口を塗り、内腔は空けておく（血液は出さない）
-        self._toSurfaces()
+        self._toSurfaces(True)
         for k, b in getattr(self, "sceneButtons", {}).items(): b.setChecked(k == "heart")
         self.logic.capBlood = False; self.logic.capWall = True
         self._showOnly(("心臓壁", "心筋", "人工物・石灰化", "パッチ"))

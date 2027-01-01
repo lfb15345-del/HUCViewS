@@ -44,6 +44,9 @@ class CoreMixin:
         if vol is None or seg is None:
             raise RuntimeError("CT と臓器ラベル（TotalSegmentator）が見つかりません。先に入口で「3D を作る」を行ってください。")
         if getattr(self, "vol", None) is not None and vol is not self.vol:   # 別の CT に変わった: 前の CT の計算をすべて捨てる（前は断面の計算だけで、計画・真腔・術後・印・「1つ戻す」が残った）
+            try:
+                if self.workSig(): self.storeWork()                            # 前の CT の作業は、捨てる前に症例の中の記録へ（戻ってきた時に続きから。版 30）
+            except Exception: _err("store before switch")
             self.resetCase()
         self.vol, self.seg = vol, seg
         try:                                                                  # 血液のしきい値: 心臓の画面がこの CT で較正した値（較正は CT ごと。別の CT の較正は使わない。前は、
@@ -99,48 +102,7 @@ class CoreMixin:
         if float(zz.max() - zz.min()) < 80 or fov < 220:                      # 心臓だけの撮影（FOV が小さい）では大動脈が少ししか写っていない
             raise RuntimeError(f"この CT は心臓だけの撮影です（撮影範囲 {fov:.0f} mm・大動脈 {zz.max() - zz.min():.0f} mm 分）。"
                                "大動脈サイジングは、胸部〜腹部まで撮った造影 CT で使ってください。")
-        ilR = self._mask(("iliac artery right",)); ilL = self._mask(("iliac artery left",))
-        status("1/4 鼠径部まで血管をたどっています…")
-        ext = {}
-        for name, m, fem in (("右腸骨", ilR, ("femur right",)), ("左腸骨", ilL, ("femur left",))):
-            if m is None or m.sum() < 200: continue
-            e = self._extendToGroin(m, self._mask(fem))
-            if e is not None: ext[name] = e
-        vessel = aorta.copy()
-        for m in (ilR, ilL):
-            if m is not None: vessel |= m
-        for e in ext.values(): vessel |= e
-        self.extMask = None
-        for e in ext.values(): self.extMask = e if self.extMask is None else (self.extMask | e)
-        # 0.6 mm 等方の表面。5mm 厚でコインを積んだようにならないよう、符号付き距離（mm 単位）で滑らかに作る
-        sp = np.array(vol.GetSpacing())[::-1]                                 # (z, y, x) mm
-        ISO = 1.0
-        f = sp / ISO
-        bb = _bbox(vessel, 5)                                                 # 延長部のつなぎ目をふさぐ（2 回ふくらませて 2 回縮める）。ラベルの範囲 + 5 の中だけで足りる（結果は同じ）
-        if bb is not None: vc = np.zeros_like(vessel); vc[bb] = ndimage.binary_closing(vessel[bb], iterations=2); vessel = vc
-        vessel = self._bridge(vessel, np.array(vol.GetSpacing())[::-1], status)  # ラベルの途切れ（5mm 厚で多い）を橋渡し
-        ix = np.argwhere(vessel); lo = np.maximum(ix.min(0) - 4, 0); hi = np.minimum(ix.max(0) + 5, vessel.shape)
-        crop = tuple(slice(int(a), int(b)) for a, b in zip(lo, hi))           # 血管の周りだけで計算（速さ）
-        A0 = self._ijk2ras(); A = A0.copy()
-        A[:3, 3] = (A0 @ np.r_[lo[2], lo[1], lo[0], 1.0])[:3]
-        hu = slicer.util.arrayFromVolume(vol)
-        lum = vessel[crop] & (hu[crop] >= self.thr)                           # 血管の周り（crop）だけで計算（外はいつも False。前は CT 全体で計算していた。結果は同じ）
-        lum = ndimage.binary_opening(lum, iterations=1)
-        for k in range(lum.shape[0]): lum[k] = ndimage.binary_fill_holes(lum[k])
-        from concurrent.futures import ThreadPoolExecutor                     # 外形と内腔のなめらかな形を同時に作る（距離変換・ぼかし・拡大は scipy.ndimage だけ。値は 1 つずつの時と同じ）
-        with ThreadPoolExecutor(2) as ex: iso, liso0 = ex.map(lambda m_: self._smoothIso(m_, sp, f), (vessel[crop], lum))
-        # 細かくした格子の本当の刻み（前は ISO / sp として計算していて、5 mm スライスの CT では面の奥の端が約 4 mm ずれ、
-        # 面全体が体軸の向きに約 1% 引き伸ばされていた。1 mm 前後のスライスでは差はほとんど無い）
-        A[:3, :3] = A0[:3, :3] * _zoomStep(vessel[crop].shape, iso.shape, f)[::-1]
-        lab, n = ndimage.label(iso)
-        if n > 1:
-            sizes = ndimage.sum(iso, lab, range(1, n + 1)); iso = lab == (1 + int(np.argmax(sizes)))
-        self.surf = {"outer": self._surface(iso, A)}
-        status("1/4 内腔（造影部分）の表面を作成中…")
-        liso = liso0 & iso
-        self.surf["lumen"] = self._surface(liso, A) if liso.sum() > 100 else self.surf["outer"]
-        self._cutters = {}; self.cache = {}; self.override = {}
-        self._models()
+        aorta, ilR, ilL, ext = self._vesselSurfaces(status, aorta)
         import ExtractCenterline
         ecl = ExtractCenterline.ExtractCenterlineLogic()
         status("2/4 中心線を計算中（VMTK）…")
@@ -212,28 +174,82 @@ class CoreMixin:
                 status(f"注意: {k} 側の中心線を分離できませんでした（分岐がうまく取れていません）。3D で確認してください。")
                 continue
             paths[name] = best
+        self._clearCurves()
+        for name, pts in paths.items():
+            s = np.r_[0, np.cumsum(np.linalg.norm(np.diff(pts, axis=0), axis=1))]
+            self._addCurve(name, [np.array([np.interp(t, s, pts[:, i]) for i in range(3)]) for t in np.arange(0, s[-1], 10.0).tolist() + [s[-1]]])
+        status("4/4 中心線ができました（経路 {} 本）".format(len(paths)))
+        self._autoMarkers = True; self._autoSig = None
+        return list(paths.keys())
+
+    def _clearCurves(self):
         for n in list(slicer.util.getNodesByClass("vtkMRMLMarkupsCurveNode")):
             if n.GetName().startswith("SA 中心線"): slicer.mrmlScene.RemoveNode(n)
-        self.curves = {}; self.frames = {}; self._built = {}; self._builtOld = {}; self.markers = []; self.baseS = None
-        for name, pts in paths.items():
-            c = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLMarkupsCurveNode", f"SA 中心線 {name}")
-            s = np.r_[0, np.cumsum(np.linalg.norm(np.diff(pts, axis=0), axis=1))]
-            wasMod = c.StartModify()                                          # 点を足すたびに知らせを出さない（まとめて 1 回）
-            for t in np.arange(0, s[-1], 10.0).tolist() + [s[-1]]:
-                q = np.array([np.interp(t, s, pts[:, i]) for i in range(3)]); c.AddControlPoint(vtk.vtkVector3d(*q))
-            c.EndModify(wasMod)
-            col = PATH_COLORS.get(name, (1.0, 0.85, 0.2))
-            d = c.GetDisplayNode(); d.SetSelectedColor(*col); d.SetColor(*col); d.SetActiveColor(*col)
-            d.SetGlyphScale(1.6); d.SetLineThickness(0.4); d.SetPointLabelsVisibility(False); d.SetVisibility(False)
-            try: d.SetOccludedVisibility(True); d.SetOccludedOpacity(0.55)          # 血管の中の中心線も透けて見える
-            except Exception: pass
-            try: d.SetPropertiesLabelVisibility(False)
-            except Exception: pass
-            c.SetCurveTypeToCardinalSpline(); c.SetLocked(True)
-            self.curves[name] = c
-        status("4/4 中心線ができました（経路 {} 本）".format(len(paths)))
-        self._autoMarkers = True
-        return list(paths.keys())
+        self.curves = {}; self.frames = {}; self._built = {}; self._builtOld = {}; self.markers = []; self.baseS = None; self._autoCps = {}
+
+    def _addCurve(self, name, pts):
+        """中心線の曲線（制御点 pts）を 1 本作る。自動で作ったままかを見分けるために、制御点を覚える"""
+        c = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLMarkupsCurveNode", f"SA 中心線 {name}")
+        wasMod = c.StartModify()                                              # 点を足すたびに知らせを出さない（まとめて 1 回）
+        for q in pts: c.AddControlPoint(vtk.vtkVector3d(*[float(v) for v in q]))
+        c.EndModify(wasMod)
+        col = PATH_COLORS.get(name, (1.0, 0.85, 0.2))
+        d = c.GetDisplayNode(); d.SetSelectedColor(*col); d.SetColor(*col); d.SetActiveColor(*col)
+        d.SetGlyphScale(1.6); d.SetLineThickness(0.4); d.SetPointLabelsVisibility(False); d.SetVisibility(False)
+        try: d.SetOccludedVisibility(True); d.SetOccludedOpacity(0.55)              # 血管の中の中心線も透けて見える
+        except Exception: pass
+        try: d.SetPropertiesLabelVisibility(False)
+        except Exception: pass
+        c.SetCurveTypeToCardinalSpline(); c.SetLocked(True)
+        self.curves[name] = c; self._autoCps[name] = self._cps(name)
+
+    def _vesselSurfaces(self, status=print, aorta=None):
+        """大動脈・腸骨動脈の面（外周・内腔）を、AI のラベルと CT から作る（self.surf）。→ (大動脈, 右腸骨, 左腸骨, 鼠径部までの延長)。同じ症例・同じしきい値なら、いつも同じ形"""
+        from scipy import ndimage
+        vol = self.vol
+        if aorta is None: aorta = self._mask(("aorta",), exact=True)
+        ilR = self._mask(("iliac artery right",)); ilL = self._mask(("iliac artery left",))
+        status("1/4 鼠径部まで血管をたどっています…")
+        ext = {}
+        for name, m, fem in (("右腸骨", ilR, ("femur right",)), ("左腸骨", ilL, ("femur left",))):
+            if m is None or m.sum() < 200: continue
+            e = self._extendToGroin(m, self._mask(fem))
+            if e is not None: ext[name] = e
+        vessel = aorta.copy()
+        for m in (ilR, ilL):
+            if m is not None: vessel |= m
+        for e in ext.values(): vessel |= e
+        self.extMask = None
+        for e in ext.values(): self.extMask = e if self.extMask is None else (self.extMask | e)
+        # 0.6 mm 等方の表面。5mm 厚でコインを積んだようにならないよう、符号付き距離（mm 単位）で滑らかに作る
+        sp = np.array(vol.GetSpacing())[::-1]                                 # (z, y, x) mm
+        ISO = 1.0
+        f = sp / ISO
+        bb = _bbox(vessel, 5)                                                 # 延長部のつなぎ目をふさぐ（2 回ふくらませて 2 回縮める）。ラベルの範囲 + 5 の中だけで足りる（結果は同じ）
+        if bb is not None: vc = np.zeros_like(vessel); vc[bb] = ndimage.binary_closing(vessel[bb], iterations=2); vessel = vc
+        vessel = self._bridge(vessel, np.array(vol.GetSpacing())[::-1], status)  # ラベルの途切れ（5mm 厚で多い）を橋渡し
+        ix = np.argwhere(vessel); lo = np.maximum(ix.min(0) - 4, 0); hi = np.minimum(ix.max(0) + 5, vessel.shape)
+        crop = tuple(slice(int(a), int(b)) for a, b in zip(lo, hi))           # 血管の周りだけで計算（速さ）
+        A0 = self._ijk2ras(); A = A0.copy()
+        A[:3, 3] = (A0 @ np.r_[lo[2], lo[1], lo[0], 1.0])[:3]
+        hu = slicer.util.arrayFromVolume(vol)
+        lum = vessel[crop] & (hu[crop] >= self.thr)                           # 血管の周り（crop）だけで計算（外はいつも False。前は CT 全体で計算していた。結果は同じ）
+        lum = ndimage.binary_opening(lum, iterations=1)
+        for k in range(lum.shape[0]): lum[k] = ndimage.binary_fill_holes(lum[k])
+        from concurrent.futures import ThreadPoolExecutor                     # 外形と内腔のなめらかな形を同時に作る（距離変換・ぼかし・拡大は scipy.ndimage だけ。値は 1 つずつの時と同じ）
+        with ThreadPoolExecutor(2) as ex: iso, liso0 = ex.map(lambda m_: self._smoothIso(m_, sp, f), (vessel[crop], lum))
+        # 細かくした格子の本当の刻み（前は ISO / sp として計算していて、5 mm スライスの CT では面の奥の端が約 4 mm ずれ、
+        # 面全体が体軸の向きに約 1% 引き伸ばされていた。1 mm 前後のスライスでは差はほとんど無い）
+        A[:3, :3] = A0[:3, :3] * _zoomStep(vessel[crop].shape, iso.shape, f)[::-1]
+        lab, n = ndimage.label(iso)
+        if n > 1:
+            sizes = ndimage.sum(iso, lab, range(1, n + 1)); iso = lab == (1 + int(np.argmax(sizes)))
+        self.surf = {"outer": self._surface(iso, A)}
+        status("1/4 内腔（造影部分）の表面を作成中…")
+        liso = liso0 & iso
+        self.surf["lumen"] = self._surface(liso, A) if liso.sum() > 100 else self.surf["outer"]
+        self._cutters = {}; self.cache = {}; self.override = {}
+        self._models(); return aorta, ilR, ilL, ext
 
     def _bridge(self, mask, sp, status=print, maxGap=25.0, r=2.5):
         """離れたラベルの破片を、一番近い点どうしを細い円柱でつないで本体に合流させる"""
@@ -438,7 +454,7 @@ class CoreMixin:
         c = self.curves.get(name)
         if c is None: raise RuntimeError("中心線がありません")
         cp = slicer.util.arrayFromMarkupsCurvePoints(c, world=True).astype(float)
-        self.path = name
+        self.path = name; auto = self._isAutoCurve(name)
         built = self._built.get(name)
         if built is not None and built["n"] == c.GetNumberOfControlPoints() and np.allclose(built["cp"], slicer.util.arrayFromMarkupsControlPoints(c, world=True)):
             self.frames[name] = built["frames"]; self._use(name); self.straight = built["vol"]
@@ -455,11 +471,12 @@ class CoreMixin:
             self.straight = self._straighten(name)
             self._built[name] = dict(n=c.GetNumberOfControlPoints(), cp=slicer.util.arrayFromMarkupsControlPoints(c, world=True), frames=self.frames[name], vol=self.straight)
             self._builtRemember(name)
+            if auto: self._autoCps[name] = self._cps(name)                     # 置き直しただけ（手直しではない）
         self.sharedLen = self._sharedLength()
         status("断面を計算中…")
         self._profile()
         if getattr(self, "_autoMarkers", False):
-            self._autoMarkers = False; self._prefillMarkers()
+            self._autoMarkers = False; self._prefillMarkers(); self._autoSig = self._stateSig()   # ここまでは自動の分（「保存していない変更」に数えない）
         self.curS = min(self.curS, self.length)
         self.showLayout()
         self.setRotation(0.0)

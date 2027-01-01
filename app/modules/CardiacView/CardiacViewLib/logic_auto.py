@@ -347,6 +347,7 @@ class AutoMixin:
             print(f"[CardiacView 点検] 作業用の画像: {work.GetName()} → 元の CT: {self.sourceVolume.GetName() if self.sourceVolume else 'なし'}（{how}）")
         try: self.lastSpacing = float(min(self.workVolume.GetSpacing())) if self.workVolume else 1.2
         except Exception: self.lastSpacing = 1.2
+        for k in self._laterMissing(): self.visible[k] = False                # 骨・軟部組織の面は、初めて出す時に作る
         self.clip = slicer.mrmlScene.GetFirstNodeByName("CV clip")
         try:
             self.on4D = False

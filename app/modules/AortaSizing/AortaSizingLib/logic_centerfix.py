@@ -321,6 +321,7 @@ class CenterlineFixMixin:
                 f = phi * (k - a) / (b + 1 - a); Nk = N[k] * math.cos(f) + np.cross(T[k], N[k]) * math.sin(f)
                 N[k] = Nk / np.linalg.norm(Nk); B[k] = np.cross(T[k], N[k])
             for arr, src in ((P, Po), (T, old["T"]), (N, old["N"]), (B, old["B"])): arr[b + 1:] = src[ko:]
+        for arr, src in ((P, Po), (T, old["T"]), (N, old["N"]), (B, old["B"])): arr[:a] = src[:a]   # 直した所より上流も、前のフレームのまま（伸ばした画像・断面は前のを使うので。前は 0.05 mm までずれていて、症例を開き直すと画像がわずかに変わった）
         new.update(P=P, T=T, N=N, B=B)
         oldArr = slicer.util.arrayFromVolume(vol).copy()
         out = np.empty((Kn,) + oldArr.shape[1:], np.int16)

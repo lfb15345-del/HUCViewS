@@ -235,6 +235,8 @@ class SectionMixin:
     def _profile(self, reuse=None):
         K = len(self.s); ks = np.arange(0, K, 4)
         res = np.full((K, 4), np.nan)
+        g = self.__dict__.pop("_profGiven", None)                              # 症例の記録から戻す時: 保存した時の径をそのまま使う（中心線を一部直した後は、測り直すと補間の位置が変わって 0.01 mm ほどずれる）
+        if g is not None and g[:2] == (self.path, self.mode) and g[2].shape == res.shape: self._profileShow(g[2]); return
         if reuse is not None:                                          # 局所の修正: 変わっていない所は前の値をそのまま使う
             old, a, b, shift = reuse
             res[:a] = old[:a]; res[b + 1:] = old[b + 1 - shift:]
@@ -252,6 +254,10 @@ class SectionMixin:
         for i in range(4):                                             # 2 mm ごとの値を 0.5 mm に補間（グラフ用）
             ok = ~np.isnan(res[:, i])
             if ok.sum() > 1: res[:, i] = np.interp(self.s, self.s[ok], res[ok, i])
+        self._profileShow(res)
+
+    def _profileShow(self, res):
+        """径の推移（K × 面積・Deq・Dmax・Dmin）を覚えて、グラフに出す"""
         self.prof = res
         tbl = slicer.mrmlScene.GetFirstNodeByName("SA 径の推移") or slicer.mrmlScene.AddNewNodeByClass("vtkMRMLTableNode", "SA 径の推移")
         from vtk.util.numpy_support import numpy_to_vtk

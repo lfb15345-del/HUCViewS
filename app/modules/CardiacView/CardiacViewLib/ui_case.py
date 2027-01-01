@@ -65,10 +65,11 @@ class CaseUIMixin:
     def onBuild(self):
         return self.onQuick()
 
-    def _toSurfaces(self):
+    def _toSurfaces(self, choose=False):
         """面の表示（色分け面・心筋の断面など）へ切り替える前に、VR と 4D を止める。
-        VR が上に残ると、面の色分けも切り口も VR に隠れて「一部しか切れていない」ように見えるため"""
-        L = self.logic
+        VR が上に残ると、面の色分けも切り口も VR に隠れて「一部しか切れていない」ように見えるため。
+        choose=True: 出す層は、この後で呼んだ側が決める（_showOnly など。それまで骨・軟部組織の面を作らない）"""
+        L = self.logic; L._laterHold = bool(choose)
         try:
             if getattr(L, "on4D", False): self._end4D()
             if getattr(L, "vrOn", False): L.showVR(False)
@@ -78,6 +79,7 @@ class CaseUIMixin:
             L._vrLabel()
             if getattr(L, "_tuneLater", False): qt.QTimer.singleShot(0, lambda: L.tunePerformance() if _cvCur() is L and not getattr(L, "vrOn", False) else None)      # 面の速さは、面を初めて出した時に測る
         except Exception as e: print("toSurfaces:", e)
+        finally: L._laterHold = False
 
     def onAortaSizing(self):
         if hasattr(slicer.modules, "aortasizing"):                           # 新しい「大動脈サイジング」画面へ

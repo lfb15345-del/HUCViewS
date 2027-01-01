@@ -209,6 +209,8 @@ class FourDMixin:
         if on:
             st = dict(vr=bool(getattr(self, "vrOn", False)), models={}, bg={})
             if getattr(self, "vrDisplay", None) is not None: self.vrDisplay.SetVisibility(False)
+            for k in self._laterMissing():
+                if self.visible.get(k, False): self.buildLater(k)               # 動かない骨・軟部組織は 4D と一緒に出る
             for k, n in self.layerModels.items():
                 d = n.GetDisplayNode() if n else None
                 if d is not None: d.SetVisibility(k in self.STATIC_4D and bool(self.visible.get(k, False)))

@@ -234,6 +234,7 @@ class VRMixin:
         vr = bool(getattr(self, "vrOn", False))
         for k, n in self.layerModels.items():
             if n and n.GetDisplayNode(): n.GetDisplayNode().SetVisibility(self._layerShown(k))
+        self._laterShow()                                                    # まだ作っていない骨・軟部組織を出すことになったら、ここで作る
         if vr:
             for nm in CAP_NODES:
                 cap = slicer.mrmlScene.GetFirstNodeByName(nm)

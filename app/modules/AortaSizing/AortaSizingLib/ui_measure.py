@@ -50,9 +50,25 @@ class MeasureUIMixin:
             if say: self._say("枝の印をやめました。")
 
     # ---------------------------------------------------------------- 1 中心線
+    def onRestore(self):
+        """症例に前回の作業が残っていれば、その続きから → True。無い・読めない時は False（自動で作る）"""
+        L = self.logic; ok = False
+        qt.QApplication.setOverrideCursor(qt.Qt.WaitCursor)
+        try: ok = L.restoreWork(self._say)
+        except Exception as e:
+            import traceback; traceback.print_exc(); L.resetCase()
+            self._say(f"⚠ 前回の作業の記録を読めませんでした（{e}）。自動で作り直します。記録は症例の中に残してあります。")
+        finally: qt.QApplication.restoreOverrideCursor()
+        if not ok: return False
+        for b in self.tplBtns:
+            if b.text == (L.storedUI or {}).get("tpl"): b.checked = True
+        self._step = self._firstOpen(); self._syncPathButtons(); self.showStep(1); self.refreshLists()
+        n = sum(1 for m in L.markers if not m.get("auto"))
+        self._say(f"前回の続きから開きました（全長 {L.length:.0f} mm・置いた印 {n}・計測 {len(L.measureNodes())}）。初めから作り直す時は「1 中心線」の「自動で中心線を作る」。"); return True
+
     def onAuto(self):
         def run():
-            paths = self.logic.autoCenterline(self._say)
+            paths = self.logic.autoCenterline(self._say); self.logic.adoptMeasures()
             first = "大動脈→右腸骨" if "大動脈→右腸骨" in paths else paths[0]
             self.logic.selectPath(first, self._say)
             self._syncPathButtons(); self.refreshReadout(); self.refreshLists()

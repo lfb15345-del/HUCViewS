@@ -81,24 +81,13 @@ class MetalMixin:
         wW[b2] = ndimage.binary_dilation(wW[b2], iterations=max(1, int(round(2.5 / sp.min()))))   # ワイヤーのにじみ（金属のまわりの明るい所）も骨にしない
         return dict(mask=wire, at=(i0, j0, k0), src=src, workMask=wW, n=int(keep.sum()), mm3=round(float(wire.sum() * vox)))
 
-    def _buildBone(self, arr, work, spacing, segNode, boneMask, body):
-        """骨の面。胸骨ワイヤー（金属）は骨から抜いて、人工物（銀）の面に入れる（骨の中に埋もれて見えなくなるため）"""
+    def _buildWires(self, work, segNode):
+        """胸骨ワイヤー（金属）を探して、人工物（銀）の面に入れる（骨の中に埋もれて見えなくなるため。骨の面からは抜く → logic_later の _boneSurface）。→ 見つけた物"""
         from scipy import ndimage
-        # AI の骨ラベルは 3mm 格子でカクカク → 形は CT 値（≥200HU）で取り、ラベルは「どこが骨か」の目印にだけ使う
-        near = _withinMM(boneMask, 3.0, spacing)
-        bm = (arr >= 200) & near
-        if body is not None: bm &= body
-        if segNode is not None:
-            vv = self._segmentMaskArray(segNode, work, ("aorta", "vena cava", "pulmonary", "heart", "atrial appendage", "brachiocephalic", "subclavian", "carotid", "iliac", "kidney"))
-            if vv is not None: bm &= ~ndimage.binary_dilation(vv, iterations=1)
         wires = None
         try: wires = self.findWires(work, segNode)
         except Exception as e:
             import traceback; traceback.print_exc(); print("wires:", e)
-        if wires is not None: bm &= ~wires["workMask"]
-        bm = ndimage.binary_closing(bm, iterations=1)
-        bm = self._cleanBinary(bm.astype(np.uint8), spacing, minVox=150)
-        self.layerModels["骨"] = self._surfaceFromBinary(bm, work, "骨", common.BONE_COLOR, 2); self.visible["骨"] = True
         old = slicer.mrmlScene.GetFirstNodeByName("CV 胸骨ワイヤー")             # 胸骨ワイヤーは別の層（銅色）にせず、人工物（銀）の層にまとめる（先生の判断・版 15）。前の版の層は消す
         if old: slicer.mrmlScene.RemoveNode(old)
         self.layerModels.pop("胸骨ワイヤー", None); self.visible.pop("胸骨ワイヤー", None); self.wireStats = dict(n=0, mm3=0); self._wirePD = None
@@ -111,7 +100,7 @@ class MetalMixin:
             pd = vtk.vtkPolyData(); pd.DeepCopy(model.GetPolyData()); self._wirePD = pd   # 面だけ持っておき、人工物の面に足す（buildImplantsCalc → _withWires）
             slicer.mrmlScene.RemoveNode(model)
             self.wireStats = dict(n=wires["n"], mm3=wires["mm3"])
-        print("胸骨ワイヤー:", self.wireStats)
+        print("胸骨ワイヤー:", self.wireStats); return wires
 
     def redoMetal(self, status=lambda m: None):
         """前に作った症例で、骨・人工物（胸骨ワイヤーを含む）・石灰化だけ作り直す（保存してある AI ラベルを使う）。画面のボタンは無い（試験・保守用）"""
@@ -123,7 +112,8 @@ class MetalMixin:
         status("骨のラベルを取得中…"); boneMask = self._boneMaskArray(segNode, work)
         if boneMask is not None:
             status("骨・胸骨ワイヤーを作り直しています…"); slicer.app.processEvents()
-            self._buildBone(arr, work, spacing, segNode, boneMask, self._bodyMask(arr))
+            wires = self._buildWires(work, segNode)
+            if self.layerModels.get("骨") is not None: self._boneSurface(arr, work, spacing, segNode, boneMask, self._bodyMask(arr), wires)      # まだ作っていない骨の面は、出す時に
         status("人工物・石灰化を探しています…"); slicer.app.processEvents()
         self.buildImplantsCalc(arr, work, spacing, segNode, boneMask)
         for k in ("骨", "人工物", "石灰化"):
@@ -139,7 +129,7 @@ class MetalMixin:
         return f"作り直しました: 人工物 {s.get('metal_n', 0)} 個・胸骨ワイヤー {w.get('n', 0)} 個（どちらも銀）・石灰化 {s.get('calc_n', 0)} 個（黄白）"
 
     def _withWires(self, model):
-        """人工物の層（model。無ければ None）に、_buildBone で作って持っておいた胸骨ワイヤーの面を足す。ワイヤーだけの時は人工物の層をワイヤーで作る"""
+        """人工物の層（model。無ければ None）に、_buildWires で作って持っておいた胸骨ワイヤーの面を足す。ワイヤーだけの時は人工物の層をワイヤーで作る"""
         wpd = getattr(self, "_wirePD", None); self._wirePD = None
         if wpd is None or wpd.GetNumberOfPoints() == 0: return model
         if model is None:

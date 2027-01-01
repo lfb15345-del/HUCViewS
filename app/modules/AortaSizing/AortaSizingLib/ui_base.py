@@ -88,6 +88,7 @@ class WidgetBaseMixin:
         except Exception as e: self._say(str(e)); return
         if getattr(self, "_autoTried", None) == vol.GetID(): return
         self._autoTried = vol.GetID()
+        if self.onRestore(): return
         self._say("中心線を自動で作っています（1 分ほど。開いた時に自動）…")
         self.onAuto()
 

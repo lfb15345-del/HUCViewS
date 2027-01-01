@@ -145,7 +145,9 @@ class SurfaceMixin:
         B = [n.GetPolyData().GetBounds() for n in self.layerModels.values() if n and n.GetPolyData() and n.GetPolyData().GetNumberOfPoints()]
         if not B:
             self.bounds = None; return
-        A = np.array(B); self.bounds = (A[:, 0::2].min(0), A[:, 1::2].max(0))
+        A = np.array(B); lo, hi = A[:, 0::2].min(0), A[:, 1::2].max(0); bx = self._laterBox()
+        if bx: lo, hi = np.minimum(lo, bx[0]), np.maximum(hi, bx[1])           # まだ作っていない骨・軟部組織の分
+        self.bounds = (lo, hi)
 
     def _namesFor(self, name):
         if name == "人工物・石灰化": return ["人工物", "石灰化", "胸骨ワイヤー"]

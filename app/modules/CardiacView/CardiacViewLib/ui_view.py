@@ -22,6 +22,8 @@ class ViewUIMixin:
 
     def _onLayerCheck(self, name, on):
         L = self.logic; L.setLayerVisible(name, on, user=True)
+        if on and name in L.LATER and not L.visible.get(name, False):         # 面を作れなかった（理由は下の文に出ている）: チェックを戻す
+            cb = self.layerChecks[name]; cb.blockSignals(True); cb.checked = False; cb.blockSignals(False); return
         if getattr(L, "on4D", False) and on and not any(k in L.STATIC_4D for k in L._namesFor(name)):
             self._status(f"4D 中は「{name}」の面は出しません（動く心臓と重なるため）。「4D を終了」で表示されます。骨・軟部組織・人工物は 4D でも一緒に出せます。")
 
@@ -214,7 +216,10 @@ class ViewUIMixin:
         if getattr(L, "on4D", False): self._end4D()
         if not L.layerModels: return
         if self._isVRFirst() and self._vrScene(key): return
-        if getattr(L, "vrOn", False): L.showVR(False)
+        if getattr(L, "vrOn", False):
+            L._laterHold = True                                              # 出す層は下で決める（それまで骨の面を作らない）
+            try: L.showVR(False)
+            finally: L._laterHold = False
         for d in slicer.util.getNodesByClass("vtkMRMLVolumeRenderingDisplayNode"): d.SetVisibility(False)   # 残っている VR も必ず消す
         self._syncVR()
         try: L._vrLabel()
@@ -239,7 +244,7 @@ class ViewUIMixin:
             finally: qt.QApplication.restoreOverrideCursor()
             if not ok: want = ("血管:大動脈系", "人工物", "石灰化", "胸骨ワイヤー", "パッチ")   # 作れない時は、前と同じ血液の面で
         shown = []
-        for k in list(L.layerModels.keys()):
+        for k in list(L.layerModels.keys()) + L._laterMissing():
             on = any(k == w or (w.endswith(":") and k.startswith(w)) for w in want)
             L.setLayerVisible(k, on)
             if on: shown.append(k)
@@ -267,7 +272,7 @@ class ViewUIMixin:
             L.vrOn = True                     # 先に「VR を出している」ことにして、下の準備の間に AI の面が一瞬出ないようにする
             try:
                 want = ("心臓壁", "心筋", "人工物", "石灰化", "胸骨ワイヤー", "パッチ") if key == "heart" else self.SCENES[key]
-                for k in list(L.layerModels): L.visible[k] = any(k == w or (w.endswith(":") and k.startswith(w)) for w in want)      # 層の選び方も場面に合わせておく（面に切り替えた時・切る範囲）
+                for k in list(L.layerModels) + L._laterMissing(): L.visible[k] = any(k == w or (w.endswith(":") and k.startswith(w)) for w in want)      # 層の選び方も場面に合わせておく（面に切り替えた時・切る範囲）
                 names = {n: any(L.visible.get(k, False) for k in L._namesFor(n)) for n in self.layerChecks}
                 for n, cb in self.layerChecks.items(): cb.blockSignals(True); cb.checked = names[n]; cb.blockSignals(False)
                 L._applyLayerVis(); L.capBlood = False
@@ -311,14 +316,14 @@ class ViewUIMixin:
             self._status("心腔モデルがないため四腔断面を計算できません")
 
     def onLumen(self):
-        self._toSurfaces()
+        self._toSurfaces(True)
         self.logic.capBlood = False
         self._showOnly(("心臓壁",))
         self.logic.setView("A", self.fovSlider.value)
         self._applyCut()
 
     def onHeartOnly(self):
-        self._toSurfaces()
+        self._toSurfaces(True)
         self.logic.capBlood = False
         self._showOnly(("血液・血管", "人工物・石灰化", "パッチ"))
         self.logic.setView("A", self.fovSlider.value)

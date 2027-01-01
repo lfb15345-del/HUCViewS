@@ -10,7 +10,7 @@ if _HERE not in sys.path: sys.path.insert(0, _HERE)
 for _k in [k for k in list(sys.modules) if k == "CardiacViewLib" or k.startswith("CardiacViewLib.")]:
     del sys.modules[_k]                               # 読み直し（Reload）の時も部品を新しく読む
 from CardiacViewLib.common import *
-from CardiacViewLib import common, ui_build, ui_base, ui_view, ui_case, ui_patch, ui_immerse, logic_core, logic_metal, logic_auto, logic_volume, logic_surface, logic_wall, logic_aorta, logic_patch, logic_autopatch, logic_cut, logic_vr, logic_vrbake, logic_perf, logic_layout, logic_mouse, logic_4d, logic_look, logic_immerse
+from CardiacViewLib import common, ui_build, ui_base, ui_view, ui_case, ui_patch, ui_immerse, logic_core, logic_later, logic_metal, logic_auto, logic_volume, logic_surface, logic_wall, logic_aorta, logic_patch, logic_autopatch, logic_cut, logic_vr, logic_vrbake, logic_perf, logic_layout, logic_mouse, logic_4d, logic_look, logic_immerse
 from CardiacViewLib.logic_cut import _Inset
 from CardiacViewLib.logic_layout import _MprMark
 
@@ -22,6 +22,7 @@ from CardiacViewLib.logic_layout import _MprMark
 #   CardiacViewLib/ui_patch.py — パッチ（塗って色分け・自動で探す・外す）・VSD
 #   CardiacViewLib/ui_immerse.py — 没入（3D だけの全画面と、下の操作の帯）・中に入るの入口
 #   CardiacViewLib/logic_core.py — 土台（初期化・シーンの小道具）と、層（面）の作成・表示・色合い・つや
+#   CardiacViewLib/logic_later.py — 後から作る面（骨・軟部組織。初めて出す時に作る）
 #   CardiacViewLib/logic_metal.py — 人工物（金属・胸骨ワイヤー）・骨・石灰化
 #   CardiacViewLib/logic_auto.py — 全自動（CT の読み込み・格子・AI・較正・品質・手順・シーンの引き継ぎ）
 #   CardiacViewLib/logic_volume.py — 元の CT と作業用の画像・AI のラベル（マスク）の取り出し
@@ -60,11 +61,11 @@ class CardiacViewWidget(ui_build.WidgetBuildMixin, ui_base.WidgetBaseMixin, ui_v
 
 
 # =============================================================================== Logic
-class CardiacViewLogic(logic_core.CoreMixin, logic_metal.MetalMixin, logic_auto.AutoMixin, logic_volume.VolumeMixin, logic_surface.SurfaceMixin, logic_wall.WallMixin, logic_aorta.AortaMixin, logic_patch.PatchMixin, logic_autopatch.AutoPatchMixin, logic_cut.CutMixin, logic_vr.VRMixin, logic_vrbake.VRBakeMixin, logic_perf.PerfMixin, logic_layout.LayoutMixin, logic_mouse.MouseMixin, logic_4d.FourDMixin, logic_look.LookMixin, logic_immerse.ImmerseMixin, ScriptedLoadableModuleLogic):
+class CardiacViewLogic(logic_core.CoreMixin, logic_later.LaterMixin, logic_metal.MetalMixin, logic_auto.AutoMixin, logic_volume.VolumeMixin, logic_surface.SurfaceMixin, logic_wall.WallMixin, logic_aorta.AortaMixin, logic_patch.PatchMixin, logic_autopatch.AutoPatchMixin, logic_cut.CutMixin, logic_vr.VRMixin, logic_vrbake.VRBakeMixin, logic_perf.PerfMixin, logic_layout.LayoutMixin, logic_mouse.MouseMixin, logic_4d.FourDMixin, logic_look.LookMixin, logic_immerse.ImmerseMixin, ScriptedLoadableModuleLogic):
     """計算と表示。中身は CardiacViewLib/logic_*.py"""
 
 
-for _m in (ui_build, ui_base, ui_view, ui_case, ui_patch, ui_immerse, logic_core, logic_metal, logic_auto, logic_volume, logic_surface, logic_wall, logic_aorta, logic_patch, logic_autopatch, logic_cut, logic_vr, logic_vrbake, logic_perf, logic_layout, logic_mouse, logic_4d, logic_look, logic_immerse):
+for _m in (ui_build, ui_base, ui_view, ui_case, ui_patch, ui_immerse, logic_core, logic_later, logic_metal, logic_auto, logic_volume, logic_surface, logic_wall, logic_aorta, logic_patch, logic_autopatch, logic_cut, logic_vr, logic_vrbake, logic_perf, logic_layout, logic_mouse, logic_4d, logic_look, logic_immerse):
     _m.CardiacViewLogic = CardiacViewLogic; _m.CardiacViewWidget = CardiacViewWidget; _m.CardiacView = CardiacView
 
 
