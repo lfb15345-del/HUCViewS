@@ -45,12 +45,13 @@ class WidgetBuildMixin:
         self.modeGrp, (self.outerBtn, self.lumenBtn) = self._seg(["外周", "内腔"], r)
         self.outerBtn.checked = True; self.outerBtn.setToolTip("径の線（赤・青）を外周で出す  [L]"); self.lumenBtn.setToolTip("径の線を内腔で出す  [L]")
         g = qt.QGridLayout(); g.setHorizontalSpacing(14); g.setVerticalSpacing(2); c.addLayout(g)
-        for j, txt in enumerate(("", "Dmax", "Dmin", "Deq", "面積 mm²")): g.addWidget(self._lab(txt, "colh"), 0, j)
-        self.vals = {}
+        for j, txt in enumerate(("", "Dmax", "Dmin", "Deq", "面積 mm²", "")): g.addWidget(self._lab(txt, "colh"), 0, j)
+        self.vals = {}; self.edgeLab = {}
         for i, (key, nm, col) in enumerate((("outer", "外周", "#59d0ff"), ("lumen", "内腔", "#ffd84d"))):
             l = self._lab(f"<span style='color:{col}'>●</span> {nm}"); g.addWidget(l, i + 1, 0)
             for j, f in enumerate(("dmax", "dmin", "deq", "area")):
                 w = self._lab("—", "val"); g.addWidget(w, i + 1, j + 1); self.vals[(key, f)] = w
+            w = self._lab(""); w.setStyleSheet("color:#ffcc33; font-size:11px"); w.setToolTip("AI: CT で縁が見えない（まわりが筋肉・食道など）ので、AI の輪郭を使っています。％ はその割合。大事な所なら「輪郭を直す」で確かめてください。手: 手で直した輪郭"); g.addWidget(w, i + 1, 5); self.edgeLab[key] = w
         r2 = qt.QHBoxLayout(); c.addLayout(r2)
         self.pinBtn = self._btn("📌 この断面を記録  P", "primary", "今の断面（外周・内腔の径）をマーカーとして残す"); r2.addWidget(self.pinBtn)
         self.baseBtn = self._btn("ここを 0 mm に", None, "ベースライン（距離の基準）にする"); r2.addWidget(self.baseBtn)

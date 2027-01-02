@@ -145,6 +145,7 @@ class ViewMixin:
 
     def setPosition(self, s):
         if self.P is None: return
+        self._studyTick()
         s = float(np.clip(s, 0, self.length)); self.curS = s; k = self._k()
         lm = slicer.app.layoutManager()
         rn = lm.sliceWidget("Red").mrmlSliceNode()

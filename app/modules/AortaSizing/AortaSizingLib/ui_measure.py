@@ -64,7 +64,7 @@ class MeasureUIMixin:
             if b.text == (L.storedUI or {}).get("tpl"): b.checked = True
         self._step = self._firstOpen(); self._syncPathButtons(); self.showStep(1); self.refreshLists()
         n = sum(1 for m in L.markers if not m.get("auto"))
-        self._say(f"前回の続きから開きました（全長 {L.length:.0f} mm・置いた印 {n}・計測 {len(L.measureNodes())}）。初めから作り直す時は「1 中心線」の「自動で中心線を作る」。"); return True
+        self._say(f"前回の続きから開きました（全長 {L.length:.0f} mm・置いた印 {n}・計測 {len(L.measureNodes())}）。初めから作り直す時は「1 中心線」の「自動で中心線を作る」。" + ("　⚠ 保存した後に径の測り方を直したので、今の測り方で測り直しました（外周は 1 mm 前後大きく出ることがあります）。" if getattr(L, "measChanged", False) else "")); return True
 
     def onAuto(self):
         def run():
@@ -147,6 +147,14 @@ class MeasureUIMixin:
         for key, m in (("outer", getattr(L, "_mO", None)), ("lumen", getattr(L, "_mL", None))):
             for f in ("dmax", "dmin", "deq", "area"):
                 self.vals[(key, f)].setText("—" if not m else (f"{m[f]:.0f}" if f == "area" else f"{m[f]:.1f}"))
+            lb = (getattr(self, "edgeLab", None) or {}).get(key)
+            if lb is not None: self._edgeShow(lb, key, m)
+
+    def _edgeShow(self, lb, key, m):
+        """輪郭の決め方の印: CT で縁が見えず AI の輪郭に頼っている所を知らせる（測るのは今の断面が決まってから。動かしている間は何もしない）"""
+        L = self.logic; k = L._k(); have = (L.path, key, k) in L.cache or (L.path, key, k) in L.override
+        how, q = L.edgeQ(k, key) if (m and have) else ("", 1.0)
+        lb.setText({"AI": "AI", "一部 AI": f"AI {100 * (1 - q):.0f}%", "手直し": "手"}.get(how, ""))
 
     # ---------------------------------------------------------------- 2 テンプレート
     def _tpl(self):
@@ -280,6 +288,8 @@ class MeasureUIMixin:
         L = self.logic; import html
         try: self._chipRefresh()
         except Exception as e: print("chips:", e)
+        try: self._studySync()
+        except Exception as e: print("study:", e)
         if getattr(self, "lenBtn", None) is not None and self.lenBtn.checked and not getattr(self, "_lenBusy", False):   # 印を置き直したら長さも
             self._lenBusy = True
             try: L.drawLengths(self._tpl() if self._tpl() != "自由" else "EVAR", True)
@@ -307,6 +317,8 @@ class MeasureUIMixin:
             m = L._mk(nm)
             self.nextHint.setText("自動で推定した位置に合わせました。断面とストレッチ像で確かめて Enter。" if (m and m.get("auto")) else
                                   ("置き済み。位置を変えるなら合わせて Enter（上書き）。" if m else "ストレッチ像のクリックか断面のホイールで位置を合わせて Enter。"))
+            d0 = L.neckBase() if nm.startswith("ネック終端") else None
+            if d0: self.nextHint.setText(f"ネックの終わり = 腎動脈のすぐ下の径（Deq {d0:.1f} mm）より {100 * (NECK_GROW - 1):.0f}% を超えて太くなる所（Deq {d0 * NECK_GROW:.1f} mm〜）。" + str(self.nextHint.text))
             self.placeBtn.setText("ここに置く  ⏎")
         else:
             self.nextLabel.setText("自由: 好きな位置にマーカーを置く"); self.nextHint.setText("位置を合わせて Enter（番号付きで残ります）。"); self.placeBtn.setText("マーカーを置く  ⏎")

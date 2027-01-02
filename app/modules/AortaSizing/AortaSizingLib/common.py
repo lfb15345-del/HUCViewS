@@ -162,7 +162,22 @@ MARK_EN = {"最下位腎動脈": "Low renal", "ネック終端（瘤の始まり
            "腕頭動脈": "BCA", "左総頸動脈": "LCCA", "左鎖骨下動脈": "LSCA", "近位ランディング": "Prox LZ",
            "瘤 / エントリー": "Entry", "遠位ランディング": "Dist LZ", "腹腔動脈": "Celiac"}
 MARK_EN.update({"上腸間膜動脈": "SMA", "右腎動脈": "R renal", "左腎動脈": "L renal"})
+TWO_VESSELS = 1.5     # 最大径がこの倍率 × 等価径 より大きい断面は、分かれ目などで 2 本の血管を 1 つに切った物（楕円なら長さ : 幅 = 2.25 : 1 に当たる）
 NPOLY = 96          # 輪郭の内部表現の点数
+# 中枢ネックの終わり: 最下位腎動脈のすぐ下の径（等価径）より 10% を超えて太くなった所（多くの CoreLab の定義。de Vries JPPM ほか, J Endovasc Ther 2023;30:449-460, doi:10.1177/15266028221082006）
+NECK_GROW = 1.10
+NECK_KEEP = 5.0       # その太さが続く長さ mm（文献の決まりではない。1 枚だけの測りそこねを拾わないため。基準の径も、腎動脈の下この長さの真ん中の値）
+
+
+def _neckEnd(deq, k0, k1):
+    """等価径の並び（STEP mm ごと・測れない所は nan）と、最下位腎動脈 k0・探す終わり k1 → (ネックの終わりの番号（無ければ None）, 基準の径 mm（測れなければ nan）)"""
+    from scipy import ndimage
+    d = np.asarray(deq, float); ok = np.isfinite(d) & (d > 0); n = int(NECK_KEEP / STEP)
+    if ok.sum() < 2 or not ok[k0:k0 + n + 1].any(): return None, float("nan")
+    i = np.arange(len(d)); d = ndimage.gaussian_filter1d(np.interp(i, i[ok], d[ok]), 2.0 / STEP); base = float(np.median(d[k0:k0 + n + 1]))
+    for k in range(k0 + n, min(k1, len(d) - n)):
+        if np.all(d[k:k + n] > NECK_GROW * base): return k, base
+    return None, base
 
 
 def _resample(xy, n=NPOLY):

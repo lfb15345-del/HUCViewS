@@ -21,6 +21,8 @@ class ReportMixin:
                 if ne:
                     cl, inn, o = self._curveLengths(ren["s"], ne["s"])
                     out.append(f"  ネック長 {cl:.1f} mm（内弯 {inn:.1f} / 外弯 {o:.1f}）")
+                    d0 = self.neckBase(); m = self._dia(ne["s"])
+                    if d0 and m: out.append(f"  ネック終端の径 Deq {m['deq']:.1f} mm = 腎動脈のすぐ下（{d0:.1f} mm）の {100 * (m['deq'] / d0 - 1):+.0f}%（終わりの決まり: +{100 * (NECK_GROW - 1):.0f}% を超える所）")
                     a = _angle(self._tangent(ren["s"] - 20, ren["s"]), self._tangent(ren["s"], ne["s"]))
                     out.append(f"  腎上角 α {a:.0f}°")
                     if bif:
@@ -283,20 +285,24 @@ class ReportMixin:
 
     def writeCSV(self, d):
         import csv
+        au = self._measAudit(); ah = [k for k, _ in au]; av = [v for _, v in au]; pq = lambda q: f"{q:.2f}" if np.isfinite(q) else ""
         with open(os.path.join(d, "markers.csv"), "w", encoding="utf-8-sig", newline="") as f:
-            w = csv.writer(f); w.writerow(["マーカー", "経路", "位置 mm", "外周 Dmax", "外周 Dmin", "外周 Deq", "外周 面積", "内腔 Dmax", "内腔 Dmin", "内腔 Deq", "内腔 面積", "クロック", "自動"])
+            w = csv.writer(f); w.writerow(["マーカー", "経路", "位置 mm", "外周 Dmax", "外周 Dmin", "外周 Deq", "外周 面積", "内腔 Dmax", "内腔 Dmin", "内腔 Deq", "内腔 面積", "クロック", "自動", "外周の決め方", "外周 CT で縁が取れた割合", "内腔の決め方", "内腔 CT で縁が取れた割合"] + ah)
             for r in self._markerRows():
-                m = r["m"]; f2 = lambda q, k: f"{q[k]:.1f}" if q else ""
+                m = r["m"]; Q = []
+                for md in ("outer", "lumen"):
+                    how, q = self.edgeQ(self._k(m["s"], m["path"]), md, m["path"]) if m["path"] in self.frames else ("なし", float("nan")); Q += [how, pq(q)]
+                f2 = lambda q, k: f"{q[k]:.1f}" if q else ""
                 w.writerow([m["name"], r["side"], f"{self.rel(m['s']):.1f}"] + [f2(r["o"], k) for k in ("dmax", "dmin", "deq", "area")]
-                           + [f2(r["l"], k) for k in ("dmax", "dmin", "deq", "area")] + [m.get("clock") or "", "要確認" if m.get("auto") else ""])
+                           + [f2(r["l"], k) for k in ("dmax", "dmin", "deq", "area")] + [m.get("clock") or "", "要確認" if m.get("auto") else ""] + Q + av)
         with open(os.path.join(d, "measurements.csv"), "w", encoding="utf-8-sig", newline="") as f:
-            w = csv.writer(f); w.writerow(["名前", "種類", "値", "場所", "位置"])
-            for r in self.measureRows(): w.writerow([r["name"], r["kind"], r["value"], r["where"], r["pos"]])
+            w = csv.writer(f); w.writerow(["名前", "種類", "値", "場所", "位置"] + ah)
+            for r in self.measureRows(): w.writerow([r["name"], r["kind"], r["value"], r["where"], r["pos"]] + av)
         with open(os.path.join(d, "profile.csv"), "w", encoding="utf-8-sig", newline="") as f:
             md = "外周" if self.mode == "outer" else "内腔"                        # 径の推移は、今表示している方（外周か内腔）。前は CSV にどちらか書いていなかった
-            w = csv.writer(f); w.writerow(["距離 mm", "ベースラインから mm", "面積", "Deq", "Dmax", "Dmin", "外周/内腔"])
+            w = csv.writer(f); w.writerow(["距離 mm", "ベースラインから mm", "面積", "Deq", "Dmax", "Dmin", "外周/内腔", "輪郭の決め方", "CT で縁が取れた割合"] + ah)
             if self.prof is not None:
-                for k in range(0, len(self.s), 4): w.writerow([f"{self.s[k]:.1f}", f"{self.rel(self.s[k]):.1f}"] + [f"{x:.1f}" for x in self.prof[k]] + [md])
+                for k in range(0, len(self.s), 4): w.writerow([f"{self.s[k]:.1f}", f"{self.rel(self.s[k]):.1f}"] + [f"{x:.1f}" for x in self.prof[k]] + [md] + (lambda h, q: ["前後の値で埋めた" if h == "なし" else h, pq(q)])(*self.edgeQ(k)) + av)
 
     def sizingSheet(self, tpl, status=print):
         """サイジングシート（A4 の PDF）: まとめ・マーカー表・手動計測・画像。CSV と PNG も同じフォルダへ"""
@@ -305,8 +311,9 @@ class ReportMixin:
         status("サイジングシート（PDF）を作成中…")
         summ = self.summary(tpl); self.writeCSV(d)
         if tpl == "TEVAR":
+            self._pdfWarn = None
             try: self.saveSineCSV(d)
-            except Exception as e: print("sine csv:", e)
+            except Exception as e: self._pdfWarn = f"SINE の一覧に書けませんでした（{e}）"; print("sine csv:", e)   # 前は画面に出ず、一覧から 1 行欠けても気づけなかった
         open(os.path.join(d, "summary.txt"), "w", encoding="utf-8").write(summ)
         doc = qt.QTextDocument(); doc.setDefaultFont(self._font(11))
         for i, (nm, fn) in enumerate(files): doc.addResource(qt.QTextDocument.ImageResource, qt.QUrl(f"img{i}.png"), qt.QImage(fn))

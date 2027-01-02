@@ -16,6 +16,8 @@ class ResearchUIMixin:
         pg = qt.QWidget(); pl = qt.QVBoxLayout(pg); pl.setContentsMargins(0, 0, 0, 0); pl.setSpacing(10)
         sc = qt.QScrollArea(); sc.setWidgetResizable(True); sc.setFrameShape(qt.QFrame.NoFrame); sc.setWidget(pg); sc.setHorizontalScrollBarPolicy(qt.Qt.ScrollBarAlwaysOff)
         sc.setStyleSheet("QScrollArea{background:transparent} QScrollArea > QWidget > QWidget{background:transparent}"); self.stack.addWidget(sc)
+        try: self._buildStudy(pl)                                        # 測り比べ（読む人の間・2 回測り）
+        except Exception: _err("study UI")
         card, c = self._card(pl, "プラーク・壁在血栓（shaggy）", "研究用")
         r = qt.QHBoxLayout(); c.addLayout(r); r.addWidget(self._lab("範囲", "muted"))
         self.plqRangeGrp, self.plqRangeBtns = self._seg(["左鎖骨下〜腹腔", "基部〜分岐", "計画の範囲"], r); self.plqRangeBtns[0].checked = True
@@ -55,6 +57,7 @@ class ResearchUIMixin:
         self._setResearch(on, save=False)
 
     def _setResearch(self, on, save=True):
+        if not on and getattr(self.logic, "study", None) is not None: self._say("測り比べの間は、「6 研究」を隠せません。"); return
         self._research = bool(on); self.resStepBtn.setVisible(self._research)
         if save:
             qt.QSettings().setValue(self.RESEARCH_KEY, "true" if self._research else "false")

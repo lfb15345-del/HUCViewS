@@ -388,6 +388,7 @@ class TevarPlanMixin:
 
     def sineRow(self):
         """解析用: 計画・遠位端の真腔・SINE の目安を 1 行に（列名 → 値）"""
+        if getattr(self, "planOrig", None): raise RuntimeError("「実際と同じ範囲で描いて比べる」を外してから書き出してください（今の範囲は計画ではなく、実際の位置です）")
         si = self.sineIdx(); pl = self.planInit()
         if not si: return None
         lg = self.planLengths() or {}
@@ -413,7 +414,7 @@ class TevarPlanMixin:
         except Exception: c = None
         row += [("術後 近位端のずれ mm", f(c.get("dP") if c else None, 1)), ("術後 遠位端のずれ mm", f(c.get("dD") if c else None, 1)),
                 ("術後 実際の長さ mm", f(c.get("realLen") if c else None, 1)), ("術後 実際の径 mm", f(c.get("Dreal") if c else None, 1))]
-        row += [("ソフトの版", self._appVersion())] + _ctProtocol(getattr(self, "vol", None))
+        row += [("術後 重ね合わせの誤差 mm", f(c.get("rms") if c else None)), ("術後 手で直した所の数", str(len(getattr(self, "postManual", None) or [])) if c else "")] + self._measAudit() + _ctProtocol(getattr(self, "vol", None))
         return row
 
     def saveSineCSV(self, d=None):

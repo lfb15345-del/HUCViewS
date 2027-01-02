@@ -40,8 +40,14 @@ class PostOpMixin:
         with ThreadPoolExecutor(8) as ex: S = list(ex.map(rd, paths))
         r = np.array(S[0][2][:3]); c = np.array(S[0][2][3:]); n = np.cross(r, c)
         S.sort(key=lambda x: float(np.dot(x[0], n)))
-        pos = np.array([float(np.dot(x[0], n)) for x in S]); dz = float(np.median(np.diff(pos))) if len(S) > 1 else 1.0
-        arr = np.stack([x[3] for x in S]); ps = S[0][1]; o = np.array(S[0][0])
+        pos = np.array([float(np.dot(x[0], n)) for x in S]); keep = np.r_[True, np.diff(pos) > 0.01]; S = [x for x, k in zip(S, keep) if k]; pos = pos[keep]      # 同じ位置の 2 枚目は使わない
+        dz = float(np.median(np.diff(pos))) if len(S) > 1 else 1.0; arr = np.stack([x[3] for x in S]); warn = ""
+        if len(S) > 1 and np.abs(pos - pos[0] - dz * np.arange(len(S))).max() > 0.5 * dz:                   # スライスが欠けている・間隔が変わる: 本当の位置に合わせて並べ直す（前は詰めて積んだので、欠けた所から先の位置がずれた）
+            gap = float(np.diff(pos).max()); z = np.arange(pos[0], pos[-1] + 1e-3, dz); i = np.clip(np.searchsorted(pos, z, "right") - 1, 0, len(pos) - 2); w = np.clip((z - pos[i]) / (pos[i + 1] - pos[i]), 0, 1).astype(np.float32)
+            new = np.empty((len(z),) + arr.shape[1:], np.int16)
+            for j in range(len(z)): new[j] = arr[i[j]] if w[j] < 1e-3 else np.rint(arr[i[j]] * (1 - w[j]) + arr[i[j] + 1] * w[j])
+            arr = new; warn = f"　⚠ スライスが欠けている所があります（間隔 最大 {gap:.1f} mm）。間は前後の画像から補いました。その近くの値は使わないでください"
+        ps = S[0][1]; o = np.array(S[0][0])
         M = np.eye(4); M[:3, 0] = r * ps[1]; M[:3, 1] = c * ps[0]; M[:3, 2] = n * dz; M[:3, 3] = o
         M = np.diag([-1, -1, 1, 1]) @ M                                              # LPS → RAS
         node = slicer.mrmlScene.GetFirstNodeByName("術後 CT")
@@ -54,7 +60,7 @@ class PostOpMixin:
         dn = node.GetDisplayNode(); dn.SetAutoWindowLevel(False); dn.SetWindowLevel(800, 200)
         self.post = node; self.postT = None; self.postMPR = [p for p, _ in mpr]; self._mprCache = None
         self._forgetPost(node)
-        status(f"術後 CT を読み込みました（{arr.shape[0]} 枚・{dz:.1f} mm 間隔）")
+        status(f"術後 CT を読み込みました（{arr.shape[0]} 枚・{dz:.1f} mm 間隔）" + warn); self.postWarn = warn
         return node
 
     def _forgetPost(self, node=None):
@@ -295,8 +301,8 @@ class PostOpMixin:
         """計画と術後の違い（中心線に沿った mm。＋ は遠位＝足側へずれた）"""
         pl = self.planInit(); ac = getattr(self, "actual", None)
         if ac is None: return None
-        lo, hi = ac["lo"], ac["hi"]
-        out = dict(dP=lo - pl["p"], dD=hi - pl["d"], planLen=pl["d"] - pl["p"], realLen=hi - lo, rms=getattr(self, "postRms", None),
+        lo, hi = ac["lo"], ac["hi"]; p0, d0 = getattr(self, "planOrig", None) or (pl["p"], pl["d"])   # 「実際と同じ範囲で描く」の間も、ずれは元の計画から測る（前は計画が実際の位置に置き換わり、ずれが 0 になった）
+        out = dict(dP=lo - p0, dD=hi - d0, planLen=self._arcLen(p0, d0, pl["path"]), realLen=self._arcLen(lo, hi, ac.get("path") or pl["path"]), rms=getattr(self, "postRms", None),
                    zres=float(self.post.GetSpacing()[2]) if getattr(self, "post", None) is not None else None,
                    rows=self.coverage(lo, hi))
         try:
@@ -479,12 +485,13 @@ class PostOpMixin:
         with open(fn, "w", newline="", encoding="utf-8-sig") as f:
             w = csv.writer(f)
             w.writerow(["位置 mm（中心線）", "基準からの位置 mm", "実際 長径", "実際 短径", "実際 面積 mm2", "実際 周径", "術前真腔 長径", "術前真腔 短径", "術前真腔 面積 mm2", "術前真腔 周径",
-                        "長径の比", "短径の比", "面積の比", "周径の比", "偽腔側への広がり mm", "壁側への広がり mm"])
+                        "長径の比", "短径の比", "面積の比", "周径の比", "偽腔側への広がり mm", "壁側への広がり mm", "重ね合わせの誤差 mm", "手で直した所の数"] + [k for k, _ in self._measAudit()])
+            au = [f"{self.postRms:.2f}" if getattr(self, "postRms", None) is not None else "", str(len(getattr(self, "postManual", None) or []))] + [v for _, v in self._measAudit()]
             for r in ex["rows"]:
                 w.writerow([f"{r['s']:.1f}", f"{self.rel(r['s']):.1f}", f"{r['maj']:.1f}", f"{r['min']:.1f}", f"{r['area']:.0f}", f"{r['per']:.1f}",
                             f"{r['tl_long']:.1f}", f"{r['tl_short']:.1f}", f"{r['tl_area']:.0f}", f"{r['tl_per']:.1f}",
                             f"{r['maj'] / r['tl_long']:.2f}", f"{r['min'] / r['tl_short']:.2f}", f"{r['area'] / r['tl_area']:.2f}", f"{r['per'] / r['tl_per']:.2f}",
-                            f"{r['d_flap']:.1f}" if np.isfinite(r["d_flap"]) else "", f"{r['d_wall']:.1f}" if np.isfinite(r["d_wall"]) else ""])
+                            f"{r['d_flap']:.1f}" if np.isfinite(r["d_flap"]) else "", f"{r['d_wall']:.1f}" if np.isfinite(r["d_wall"]) else ""] + au)
         return fn
 
     def _restent(self, status=print, thr=450.0):

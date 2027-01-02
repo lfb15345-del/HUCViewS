@@ -106,11 +106,11 @@ class PostOpUIMixin:
             if ac is None:
                 self.sameRangeBtn.blockSignals(True); self.sameRangeBtn.checked = False; self.sameRangeBtn.blockSignals(False)
                 self._say("先に「比べる」を押してください"); return
-            self._keepPD = (pl["p"], pl["d"]); self._busy(lambda: L.planSet(p=ac["lo"], d=ac["hi"]))
+            self._keepPD = L.planOrig = (pl["p"], pl["d"]); self._busy(lambda: L.planSet(p=ac["lo"], d=ac["hi"]))
             L.showOverlay3D("post", True); self.ovPost.blockSignals(True); self.ovPost.checked = True; self.ovPost.blockSignals(False)
             self._say("実際と同じ範囲に置き直しました。断面: 白 = シミュレーション、金色の点 = 実際の金属。もう一度押すと元の計画に戻ります。")
         else:
-            kp = getattr(self, "_keepPD", None)
+            kp = getattr(self, "_keepPD", None); L.planOrig = None
             if kp: self._busy(lambda: L.planSet(p=kp[0], d=kp[1])); self._say("元の計画に戻しました。")
         self._tvRefresh()
 

@@ -9,7 +9,7 @@ class LengthMixin:
     # ---------------------------------------------------------------- 計測
     def _curveLengths(self, s0, s1, path=None, rad=None):
         """中心線・内弯・外弯の長さ（内弯 = 曲がりの内側）。壁の側の長さ = ∫(1 ∓ κ r) ds（κ = 中心線の曲率、r = 半径）。
-        rad を渡すとその半径（例: グラフト）、無ければ大動脈の Deq/2"""
+        rad を渡すとその半径（例: グラフト）、無ければ大動脈の外周の Deq/2（いつも外周。前は画面が内腔の表示だと内腔、見ていない側の経路だと径 20 mm の決めつけで、内弯・外弯が変わった）"""
         F = self.frames[path or self.path]; P, T = F["P"], F["T"]
         k0, k1 = self._k(s0, path), self._k(s1, path)
         if k1 - k0 < 2: return 0.0, 0.0, 0.0
@@ -18,10 +18,14 @@ class LengthMixin:
         kap = np.linalg.norm(np.gradient(Tm, STEP, axis=0), axis=1)[k0:k1 + 1]
         if rad is not None: r = np.broadcast_to(np.asarray(rad, float), (k1 - k0 + 1,)) if np.ndim(rad) == 0 else np.interp(np.linspace(0, 1, k1 - k0 + 1), np.linspace(0, 1, len(rad)), rad)
         else:
-            pr = self.prof if (path or self.path) == self.path else None
-            r = np.array([(pr[k, 1] if pr is not None and k < len(pr) and not np.isnan(pr[k, 1]) else 20.0) / 2 for k in range(k0, k1 + 1)])
+            kq = np.unique(np.r_[np.arange(k0, k1, 4), k1]); de = self.outerAt(kq, path)[:, 1]; ok = np.isfinite(de)
+            r = np.interp(np.arange(k0, k1 + 1), kq[ok], de[ok] / 2) if ok.any() else np.full(k1 - k0 + 1, np.nan)   # 外周が 1 つも取れなければ、内弯・外弯は出さない（nan）
         ds = np.linalg.norm(np.diff(P[k0:k1 + 1], axis=0), axis=1); kr = 0.5 * (kap[:-1] * r[:-1] + kap[1:] * r[1:])
         return float(ds.sum()), float((ds * np.clip(1 - kr, 0, None)).sum()), float((ds * (1 + kr)).sum())
+
+    def _arcLen(self, s0, s1, path=None):
+        """中心線に沿った本当の長さ（mm）。位置の目盛りの差（s1 − s0）は、線をならす前の長さなので 0.5% ほど長い → 長さとして出す時はこちら"""
+        P = self.frames[path or self.path]["P"]; a, b = sorted((self._k(s0, path), self._k(s1, path))); return float(np.linalg.norm(np.diff(P[a:b + 1], axis=0), axis=1).sum())
 
     # ---------------------------------------------------------------- ぽちっと: 目印を自動で置いて、長さを 3D に
     LEN_SPECS = {"EVAR": [("Neck", "最下位腎動脈", "ネック終端（瘤の始まり）", "chain"), ("Sac", "ネック終端（瘤の始まり）", "大動脈分岐", "chain"),
@@ -52,9 +56,7 @@ class LengthMixin:
                 for k in range(k0 + int(20 / STEP), min(len(S) - int(20 / STEP), k0 + int(220 / STEP))):
                     if ratio[k] > 1.6 and np.median(De[k + int(10 / STEP):k + int(20 / STEP)]) < 0.8 * np.median(De[k - int(20 / STEP):k - int(10 / STEP)]):
                         place("大動脈分岐", S[k]); kb = k; break
-            D0 = float(np.median(De[k0:k0 + int(5 / STEP) + 1])); run = int(5 / STEP); ne = None
-            for k in range(k0 + int(5 / STEP), kb - int(10 / STEP)):
-                if np.all(De[k:k + run] > 1.1 * D0): ne = k; break
+            ne, D0 = _neckEnd(self.prof[:, 1], k0, kb - int(10 / STEP))
             if ne is not None:
                 km = ne + int(np.argmax(De[ne:kb - int(5 / STEP)])) if kb - int(5 / STEP) > ne else ne
                 if De[km] >= max(30.0, 1.3 * D0):
@@ -161,8 +163,11 @@ class LengthMixin:
         return self._metK(self._k(s, path), mode, path)
 
     def _maxIn(self, s0, s1, path=None):
-        best = None
+        """範囲の中の、外周の最大径。分かれ目のように 2 本の血管を 1 つに切った断面（最大径が等価径の 1.5 倍超）は選ばない（ほかに無い時だけ使う）"""
+        best = None; two = None
         for s in np.arange(min(s0, s1), max(s0, s1) + 0.01, 2.0):
             m = self._dia(s, path)
-            if m and (best is None or m["dmax"] > best[1]["dmax"]): best = (float(s), m)
-        return best
+            if not m: continue
+            if m["dmax"] > TWO_VESSELS * m["deq"]: two = (float(s), m) if two is None or m["dmax"] > two[1]["dmax"] else two
+            elif best is None or m["dmax"] > best[1]["dmax"]: best = (float(s), m)
+        return best or two

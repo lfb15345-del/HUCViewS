@@ -36,6 +36,7 @@ class OutputUIMixin:
         L.setRotation(keep[1]); L.setPosition(keep[0])
         if pdf:
             self._done(os.path.dirname(pdf), "サイジングシート")
+            if getattr(L, "_pdfWarn", None): self._say("⚠ サイジングシートは作りましたが、" + L._pdfWarn)
             qt.QDesktopServices.openUrl(qt.QUrl.fromLocalFile(pdf))
 
     def onPNG(self):

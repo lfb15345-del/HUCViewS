@@ -56,23 +56,29 @@ class StoreMixin:
         """計画が無い、または画面を開いた時の初期値のまま"""
         pl = getattr(self, "plan", None); return pl is None or pl == getattr(self, "_planAuto", None)
 
+    def _planReal(self):
+        """計画（「実際と同じ範囲で描く」の間は、元の計画の両端に戻した物）"""
+        pl = getattr(self, "plan", None); o = getattr(self, "planOrig", None); return dict(pl, p=o[0], d=o[1]) if pl and o else pl
+
     def _workState(self):
         """使う人が入れた分（自動のままの中心線・計画の初期値は入れない）"""
         return dict(curves={k: self._cps(k).tolist() for k in self.curves if not self._isAutoCurve(k)}, markers=_plain(self.markers), base=_plain(self.baseS),
                     over=sorted(([p, m, int(k), _plain(v)] for (p, m, k), v in self.override.items()), key=lambda r: r[:3]),
-                    plan=None if self._planIsAuto() else _plain(self.plan), entries=_plain(getattr(self, "entries", None) or []))
+                    plan=None if self._planIsAuto() else _plain(self._planReal()), entries=_plain(getattr(self, "entries", None) or []))
 
     def _stateSig(self): return hashlib.sha1(json.dumps(self._workState(), sort_keys=True).encode("utf-8")).hexdigest()[:20]
 
     def workSig(self):
         """作業のしるし。自動のまま（見ただけ）なら None。HeartView.workSignature が、保存した時のしるしと比べる"""
         if self.P is None: return None
+        if getattr(self, "study", None) is not None: n = self._storeFind(); return (n.GetAttribute("SA.sig") or None) if n is not None else None   # 測り比べの間は、症例の中の記録（前からの作業）のまま
         s = self._stateSig(); return None if s == getattr(self, "_autoSig", None) else s
 
     # ---------------------------------------------------------------- 書く
     def storeWork(self):
         """今の作業を、症例の中の記録に書く（保存の直前に呼ぶ）。→ 書いたか"""
         if self.P is None or not self.curves or self.vol is None or not slicer.mrmlScene.IsNodePresent(self.vol): return False
+        if getattr(self, "study", None) is not None: return True             # 測り比べの測定は、症例に書かない（前からの作業を上書きしない・次の人に見せない）
         st = self._workState(); cur = {}; frames = {}
         for k in self.curves:
             b = self._built.get(k); cur[k] = (np.asarray(b["cp"], float) if b is not None else self._cps(k)).tolist()      # 直している途中の点は入れない（最後に作り直した形）
@@ -82,8 +88,8 @@ class StoreMixin:
         ui = {}
         try: ui = (getattr(self, "onUI", None) or dict)()
         except Exception as e: print("store ui:", e)
-        d = dict(st, v=self.STORE_VER, curves=cur, auto=[k for k in self.curves if self._isAutoCurve(k)], frames=frames, path=self.path, cur=float(self.curS), rot=float(self.rot), mode=self.mode, thr=float(self.thr),
-                 shared=float(getattr(self, "sharedLen", self.length)), prof=None if self.prof is None else _pack(self.prof), plan=_plain(getattr(self, "plan", None)), planAuto=self._planIsAuto(), user=self.workSig() is not None, ui=_plain(ui))
+        d = dict(st, v=self.STORE_VER, mv=self.MEAS_VER, app=self._appVersion(), curves=cur, auto=[k for k in self.curves if self._isAutoCurve(k)], frames=frames, path=self.path, cur=float(self.curS), rot=float(self.rot), mode=self.mode, thr=float(self.thr),
+                 shared=float(getattr(self, "sharedLen", self.length)), prof=None if self.prof is None else _pack(self.prof), plan=_plain(self._planReal()), planAuto=self._planIsAuto(), user=self.workSig() is not None, ui=_plain(ui))
         n = self._storeFind()                                                 # 読めなかった記録は消さずに残し、別に書く
         if n is None: n = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLTextNode", self.STORE)
         n.SetText(json.dumps(d)); n.SetAttribute("SA.vol", json.dumps(self._volKey())); n.SetAttribute("SA.sig", self.workSig() or ""); return True
@@ -113,7 +119,8 @@ class StoreMixin:
                 F = {a: _unpack(f[a]) for a in ("P", "T", "N", "B", "s")}; F["length"] = float(f["length"]); self.frames[k] = F
                 self._builtOld.setdefault(k, []).append(dict(cp=np.array(d["curves"][k], float), frames={a: (v.copy() if isinstance(v, np.ndarray) else v) for a, v in F.items()}))
             self._autoMarkers = False; self.mode = d["mode"]; self.override = {(p, m, int(k)): np.array(xy, float) for p, m, k, xy in d["over"]}
-            if d["prof"]: self._profGiven = (d["path"], self.mode, _unpack(d["prof"]))
+            self.measChanged = int(d.get("mv", 1)) != self.MEAS_VER                  # 前の測り方の版で保存した症例: 径を測り直す（画面で知らせる）
+            if d["prof"] and not self.measChanged: self._profGiven = (d["path"], self.mode, _unpack(d["prof"]))
             self.markers = [dict(m) for m in d["markers"]]; self.baseS = d["base"]; self.entries = [dict(e) for e in d["entries"]]
             if d["plan"]:
                 self.plan = dict(d["plan"])
@@ -130,6 +137,7 @@ class StoreMixin:
 
     def adoptMeasures(self):
         """症例に残っていた手動計測を、一覧・出力・番号につなぎ直す（前の版で保存した症例でも）。→ つないだ数"""
+        if getattr(self, "study", None) is not None: return 0
         have = self.measureNodes(); old = self.__dict__.setdefault("_oldMeas", set()); k = 0
         for n in slicer.util.getNodesByClass("vtkMRMLMarkupsNode"):
             if not n.GetAttribute("SA.measure") or any(n is m for m in have): continue

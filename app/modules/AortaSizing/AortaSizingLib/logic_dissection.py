@@ -41,7 +41,7 @@ class DissectionMixin:
         u = ndimage.gaussian_filter1d(seg[:, 3], 5.0 / step); v = ndimage.gaussian_filter1d(seg[:, 4], 5.0 / step)   # 10 mm ほどでならす
         th = np.unwrap(np.arctan2(v, u)); sgn = -1.0 if np.mean(np.einsum("ij,ij->i", np.cross(self.B[seg[:, 1].astype(int)], self.N[seg[:, 1].astype(int)]), self.T[seg[:, 1].astype(int)])) < 0 else 1.0
         rot = sgn * np.degrees(th - th[0])                                    # B→N の回転は (B×N) まわり → T まわり（右ねじ）を正に直す
-        L_ = float(seg[-1, 0] - seg[0, 0]); net = float(rot[-1]); tot = float(np.abs(np.diff(rot)).sum())
+        L_ = self._arcLen(seg[0, 0], seg[-1, 0]); net = float(rot[-1]); tot = float(np.abs(np.diff(rot)).sum())
         def clock(i):                                                         # 足側から見た時計（前 = 12 時、患者の左 = 3 時）
             k = int(seg[i, 1]); w = u[i] * self.B[k] + v[i] * self.N[k]; w = w - (w @ self.T[k]) * self.T[k]
             ant = w @ np.array([0.0, 1.0, 0.0]); lef = w @ np.array([-1.0, 0.0, 0.0])
@@ -52,6 +52,10 @@ class DissectionMixin:
                     tlFrac=float(np.median(seg[:, 2])), offMax=float(np.hypot(u, v).max()), Dmax=float(seg[:, 5].max()), sEnd=sEnd, iliac=ilio,
                     zones=self._zoneRot(seg[:, 0], rot),
                     curve=list(zip(seg[:, 0].tolist(), rot.tolist())))
+
+    def _measAudit(self):
+        """どの CSV にも付ける記録: ソフトの版・測り方の版・血液のしきい値。[(列名, 値)]"""
+        return [("ソフトの版", self._appVersion()), ("径の測り方の版", str(self.MEAS_VER)), ("血液のしきい値 HU", f"{self.thr:.0f}"), ("しきい値の決め方", getattr(self, "thrFrom", "決まった値"))]
 
     def _appVersion(self):
         try:                                                                  # app/version.txt（この部品のフォルダから上へ探す）
@@ -95,7 +99,7 @@ class DissectionMixin:
                 ct = np.argwhere(Tm).mean(0); d = (ct - ca) * STEP; w = d[1] * self.B[k] + d[0] * self.N[k]; w = w - (w @ self.T[k]) * self.T[k]
                 off = float(np.hypot(d[0], d[1])); clk = ((math.degrees(math.atan2(w @ np.array([-1.0, 0, 0]), w @ np.array([0, 1.0, 0]))) + 360) % 360) / 30.0 or 12.0
             else: off, clk = float("nan"), float("nan")
-            prof = self.prof[k] if self.prof is not None else [np.nan] * 4
+            prof = self.outerAt([k])[0]                                        # いつも外周（前は画面が内腔の表示だと、「外周 Dmax」の列に内腔の値が入った）
             rows.append(dict(s=float(x), rel=float(self.rel(x)), aArea=aa, aDeq=2 * math.sqrt(aa / math.pi), Dmax=float(prof[2]), Dmin=float(prof[3]),
                              tArea=ta, tFrac=ta / max(aa, 1e-6), off=off, clock=clk, rot=rot.get(round(float(x), 3), float("nan")),
                              qc=("要確認" if qc[k] < 0.7 else "")))
@@ -157,7 +161,7 @@ class DissectionMixin:
         return base + rng + [("解離", "あり"), ("解離の始まり mm", f(self.rel(h["s0"]))), ("解離の終わり mm", f(self.rel(h["s1"]))), ("解離の長さ mm", f(h["length"])),
                        ("真腔の回転（正味）度", f(h["net"], 0)), ("真腔の回転（合計）度", f(h["total"], 0)), ("最大のずれ 度", f(h["maxAbs"], 0)), ("1 cm あたり 度", f(h["perCm"], 1)), ("巻き", h["hand"]),
                        ("始まりの真腔の位置（時）", f(h["clock0"])), ("終わりの真腔の位置（時）", f(h["clock1"])),
-                       ("真腔/大動脈 面積比（中央値）", f(h["tlFrac"], 2)), ("真腔の偏り 最大 mm", f(h["offMax"])), ("大動脈の最大径 mm（区間内）", f(h["Dmax"]))] + zr + audit
+                       ("真腔/大動脈 面積比（中央値）", f(h["tlFrac"], 2)), ("真腔の偏り 最大 mm", f(h["offMax"])), ("大動脈の最大の等価径 mm（区間内・壁の内側）", f(h["Dmax"])), ("外周の最大径 Dmax mm（区間内）", f(float(np.nanmax(self.outerAt(np.arange(self._k(h["s0"]), self._k(h["s1"]) + 1, 4))[:, 2]))))] + zr + audit
 
     def saveHelixCSV(self, d=None):
         row = self.helixRow()

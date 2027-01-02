@@ -12,6 +12,8 @@ class MarkerMixin:
 
     def addMarker(self, name, s=None, path=None, auto=False, clock=None):
         s = self.curS if s is None else float(s); path = path or self.path
+        if auto and self._studyAuto(name, s, path): return name                # 測り比べで、自動の印を見せない時は、控えるだけ
+        if not auto: self._studyTick()
         if name == "マーカー":                                            # 自由なマーカーは上書きせず、番号を振って残す（今ある一番大きい番号 + 1。前は数で振っていて、途中を消すと後のマーカーを上書きした）
             nums = [int(m["name"][4:]) for m in self.markers if m["name"].startswith("マーカー") and m["name"][4:].isdigit()]
             name = "マーカー{}".format(max(nums, default=0) + 1)
@@ -259,19 +261,19 @@ class MarkerMixin:
         """その項目の、だいたいの位置（mm）。わからなければ None"""
         m = self._mk(name)
         if m is not None: return m["s"], m["path"]
+        if (getattr(self, "study", None) or {}).get("hide"): return None       # 測り比べで、自動の印を見せない時は、だいたいの位置も教えない
         path = self.stepPath(name) or self.path
         try:
             if name == "瘤の最大径":
                 a = self._mk("ネック終端（瘤の始まり）") or self._mk("最下位腎動脈"); b = self._mk("大動脈分岐")
                 if a and b and self.prof is not None:
                     k0, k1 = sorted((self._k(a["s"]), self._k(b["s"])))
-                    if k1 > k0: k = k0 + int(np.nanargmax(self.prof[k0:k1, 2])); return float(self.s[k]), self.path
+                    if k1 > k0: d = self.prof[k0:k1, 2]; one = d <= TWO_VESSELS * self.prof[k0:k1, 1]; k = k0 + int(np.nanargmax(np.where(one, d, 0.0) if one.any() else d)); return float(self.s[k]), self.path   # 分かれ目（2 本の血管を 1 つに切った所）は選ばない
             if name == "ネック終端（瘤の始まり）":
                 r = self._mk("最下位腎動脈"); b = self._mk("大動脈分岐")
                 if r and b and self.prof is not None:
-                    k0, k1 = self._k(r["s"]), self._k(b["s"]); base = np.nanmedian(self.prof[k0:k0 + int(10 / STEP), 1])
-                    for k in range(k0 + int(5 / STEP), k1):
-                        if self.prof[k, 1] > base * 1.15: return float(self.s[k]), self.path
+                    k = _neckEnd(self.prof[:, 1], self._k(r["s"]), self._k(b["s"]) - int(10 / STEP))[0]      # 自動の印と同じ決まり（前は、ここだけ 15% で、自動の印は 10% だった）
+                    if k is not None: return float(self.s[k]), self.path
             if name.endswith("遠位（総大腿）") and path in self.frames:
                 fem = self._mask(("femur right",) if name.startswith("右") else ("femur left",))
                 if fem is not None and fem.sum() > 500:
@@ -282,6 +284,12 @@ class MarkerMixin:
                 if l: return l["s"] + 10.0, self.path
         except Exception as e: print("suggest:", e)
         return None
+
+    def neckBase(self):
+        """最下位腎動脈のすぐ下の径（等価径 mm。ネックの終わりの基準）。測れなければ None"""
+        r = self._mk("最下位腎動脈")
+        if r is None or self.prof is None or not self._onPath(r): return None
+        v = _neckEnd(self.prof[:, 1], self._k(r["s"]), 0)[1]; return v if np.isfinite(v) else None
 
     # ---------------------------------------------------------------- クロック位置
     def startClock(self, cb):

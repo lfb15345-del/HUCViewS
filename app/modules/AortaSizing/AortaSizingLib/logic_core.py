@@ -21,7 +21,7 @@ class CoreMixin:
         self._timer = qt.QTimer(); self._timer.setSingleShot(True); self._timer.setInterval(20)
         self._timer.connect("timeout()", self._flush)
         self.contNode = self.dLines = self.posNode = self.cursorNode = self.markG = self.mark3 = None
-        self.chart = None; self.extMask = None; self.thr = 180.0
+        self.chart = None; self.extMask = None; self.thr = 180.0; self.study = None
 
     # ---------------------------------------------------------------- 入力
     def _inputs(self):
@@ -51,8 +51,9 @@ class CoreMixin:
         self.vol, self.seg = vol, seg
         try:                                                                  # 血液のしきい値: 心臓の画面がこの CT で較正した値（較正は CT ごと。別の CT の較正は使わない。前は、
             cv = slicer.modules.cardiacview.widgetRepresentation().self().logic   # 心臓の画面が別の CT を持っている時も、その較正を使っていた）。しきい値で鼠径部への延長・内腔・径が変わる
-            self.thr = float(cv._cal().get("blood_lo", 180.0)) if getattr(cv, "sourceVolume", None) is vol else 180.0
-        except Exception: self.thr = 180.0
+            cal = (getattr(cv, "calib", None) or {}).get("blood_lo") if getattr(cv, "sourceVolume", None) is vol else None
+            self.thr, self.thrFrom = (180.0, "決まった値") if cal is None else (float(cal), "この CT で較正")
+        except Exception: self.thr, self.thrFrom = 180.0, "決まった値"
         return vol, seg
 
     def _mask(self, keys, exact=False):

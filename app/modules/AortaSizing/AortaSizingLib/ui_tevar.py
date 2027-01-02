@@ -169,7 +169,7 @@ class TevarUIMixin:
 
     def _dropSameRange(self):
         b = getattr(self, "sameRangeBtn", None)
-        if b is not None and b.checked: b.blockSignals(True); b.checked = False; b.blockSignals(False); self._keepPD = None
+        if b is not None and b.checked: b.blockSignals(True); b.checked = False; b.blockSignals(False); self._keepPD = self.logic.planOrig = None
 
     def onTvHere(self, key):
         self._dropSameRange(); self.logic.planSet(**{key: float(self.logic.curS)}); self._tvRefresh()
